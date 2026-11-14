@@ -2,6 +2,7 @@
 import { ref, watch, onMounted, onUnmounted } from 'vue'
 import {
   OptimizationMode,
+  TravelMode,
   CenterPoint,
   CATEGORY_PRESETS,
 } from '../types'
@@ -15,11 +16,14 @@ import {
   Layers,
   Eye,
   EyeOff,
-  Lock,
+  Car,
+  Bike,
+  TrainFront,
 } from 'lucide-vue-next'
 
 const props = defineProps<{
   mode: OptimizationMode
+  travelMode: TravelMode | 'mixed'
   visibleCenters: { air: boolean; road: boolean; time: boolean; manual: boolean }
   radiusKm: number
   selectedCategory: string
@@ -35,6 +39,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'update:mode', mode: OptimizationMode): void
+  (e: 'update:travelMode', mode: TravelMode): void
   (e: 'toggle-ring', mode: OptimizationMode): void
   (e: 'update:radiusKm', radius: number): void
   (e: 'update:selectedCategory', cat: string): void
@@ -43,7 +48,6 @@ const emit = defineEmits<{
   (e: 'toggle-map-placement'): void
   (e: 'set-manual-center', coords: { lat: number; lon: number }, name?: string): void
   (e: 'reset-manual-center'): void
-  (e: 'open-transit-trial'): void
 }>()
 
 const ringsMenuRef = ref<HTMLElement | null>(null)
@@ -141,16 +145,22 @@ const handleCustomQueryInput = (e: Event) => {
 
 const modeItems: { id: OptimizationMode; label: string; dotClass: string }[] = [
   { id: 'air', label: 'Air', dotClass: 'bg-sky-400' },
-  { id: 'road', label: 'Road', dotClass: 'bg-emerald-400' },
-  { id: 'time', label: 'Drive time', dotClass: 'bg-amber-400' },
+  { id: 'road', label: 'Route', dotClass: 'bg-emerald-400' },
+  { id: 'time', label: 'Travel time', dotClass: 'bg-amber-400' },
   { id: 'manual', label: 'Custom', dotClass: 'bg-violet-400' },
 ]
 
 const ringItems: { id: OptimizationMode; label: string; dotClass: string }[] = [
   { id: 'air', label: 'Air distance ring', dotClass: 'bg-sky-400' },
-  { id: 'road', label: 'Road distance ring', dotClass: 'bg-emerald-400' },
-  { id: 'time', label: 'Drive time ring', dotClass: 'bg-amber-400' },
+  { id: 'road', label: 'Route distance ring', dotClass: 'bg-emerald-400' },
+  { id: 'time', label: 'Travel time ring', dotClass: 'bg-amber-400' },
   { id: 'manual', label: 'Custom center ring', dotClass: 'bg-violet-400' },
+]
+
+const travelModeItems: { id: TravelMode; label: string; title: string; icon: typeof Car }[] = [
+  { id: 'drive', label: 'Drive', title: 'Set all locations to Car (OSRM)', icon: Car },
+  { id: 'bike', label: 'Bike', title: 'Set all locations to Bicycle (OSM)', icon: Bike },
+  { id: 'transit', label: 'Transit', title: 'Set all locations to Public Transit (OSM + GTFS)', icon: TrainFront },
 ]
 </script>
 
@@ -298,33 +308,28 @@ const ringItems: { id: OptimizationMode; label: string; dotClass: string }[] = [
 
     <!-- Travel Mode + Search Radius Row (side-by-side on mobile & desktop) -->
     <div class="grid grid-cols-12 gap-2.5 items-start">
-      <!-- Travel mode with Pro hooks -->
+      <!-- Real Multi-Modal Travel Mode Selector -->
       <div class="col-span-7 space-y-1">
-        <span class="text-xs font-medium text-zinc-400 block">Travel mode</span>
+        <div class="flex items-center justify-between text-xs">
+          <span class="font-medium text-zinc-400">Travel mode</span>
+          <span v-if="travelMode === 'mixed'" class="text-[11px] text-sky-400 font-medium">Mixed</span>
+        </div>
         <div class="grid grid-cols-3 gap-0.5 p-0.5 rounded-lg bg-zinc-900 border border-white/[0.07] text-[11px]">
           <button
+            v-for="tm in travelModeItems"
+            :key="tm.id"
             type="button"
-            class="py-1 px-1.5 rounded-md bg-zinc-800 text-white font-medium text-center whitespace-nowrap"
+            @click="emit('update:travelMode', tm.id)"
+            :title="tm.title"
+            class="py-1 px-1 rounded-md flex items-center justify-center gap-1 whitespace-nowrap font-medium transition-colors"
+            :class="
+              travelMode === tm.id
+                ? 'bg-zinc-800 text-white shadow-sm'
+                : 'text-zinc-400 hover:text-zinc-200'
+            "
           >
-            Drive
-          </button>
-          <button
-            type="button"
-            @click="emit('open-transit-trial')"
-            class="py-1 px-1 rounded-md text-zinc-400 hover:text-zinc-200 flex items-center justify-center gap-1 whitespace-nowrap transition-colors"
-            title="Mixed public transit routing (Pro trial)"
-          >
-            <Lock class="w-2.5 h-2.5 text-zinc-500 shrink-0" />
-            <span>Transit</span>
-          </button>
-          <button
-            type="button"
-            @click="emit('open-transit-trial')"
-            class="py-1 px-1 rounded-md text-zinc-400 hover:text-zinc-200 flex items-center justify-center gap-1 whitespace-nowrap transition-colors"
-            title="Cycling routing (Pro trial)"
-          >
-            <Lock class="w-2.5 h-2.5 text-zinc-500 shrink-0" />
-            <span>Bike</span>
+            <component :is="tm.icon" class="w-3 h-3 shrink-0" />
+            <span>{{ tm.label }}</span>
           </button>
         </div>
       </div>

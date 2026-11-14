@@ -1,4 +1,11 @@
 export type OptimizationMode = 'air' | 'road' | 'time' | 'manual'
+export type TravelMode = 'drive' | 'bike' | 'transit'
+
+export const TRAVEL_MODE_LABELS: Record<TravelMode, string> = {
+  drive: 'Drive',
+  bike: 'Bike',
+  transit: 'Transit',
+}
 
 export interface StartPoint {
   id: string
@@ -6,6 +13,7 @@ export interface StartPoint {
   lat: number
   lon: number
   color: string
+  travelMode?: TravelMode
 }
 
 export interface CenterPoint {
@@ -71,15 +79,15 @@ export const MODE_COLORS: Record<OptimizationMode, string> = {
 
 export const MODE_LABELS: Record<OptimizationMode, string> = {
   air: 'Minimal Air Distance',
-  road: 'Minimal Road Distance',
-  time: 'Minimal Driving Time',
+  road: 'Minimal Route Distance',
+  time: 'Minimal Travel Time',
   manual: 'Manual Center Point',
 }
 
 export const MODE_DESCRIPTIONS: Record<OptimizationMode, string> = {
   air: 'Bird-flight geometric center minimizing straight-line travel',
-  road: 'Optimal point on street network minimizing actual road distance',
-  time: 'Fastest arrival center minimizing travel duration taking speeds into account',
+  road: 'Optimal point minimizing actual network route distance',
+  time: 'Fastest arrival center minimizing travel duration across each person’s travel mode',
   manual: 'Custom user-defined center point on the map for targeted meetup searches',
 }
 
@@ -111,6 +119,7 @@ export interface StartPointTripMetric {
   startPointId: string
   startPointName: string
   color: string
+  travelMode?: TravelMode
   airDistanceMeters: number
   roadDistanceMeters: number
   drivingTimeSeconds: number

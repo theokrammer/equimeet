@@ -155,6 +155,67 @@ async function testEvaluation() {
   assert(cappedGrid.length <= 32, `Candidate grid for 6 attendees must be capped at <= 32 points to avoid OSRM 429 (got ${cappedGrid.length})`)
   assert(cappedGrid.length >= 25, `Capped grid still provides high resolution (got ${cappedGrid.length})`)
 
+  // 10. Test Mixed Per-StartPoint Travel Modes (drive, bike, transit) Propagation
+  const seenModes: string[][] = []
+  const modeAwareMockProvider: RoutingProvider = {
+    async getDistanceMatrix(origins, destinations) {
+      seenModes.push(origins.map((o) => o.travelMode || 'drive'))
+      return {
+        roadDistances: origins.map((_, oIdx) =>
+          destinations.map((__, dIdx) => (dIdx === 0 ? 2500 + oIdx * 100 : 8000 + oIdx * 500))
+        ),
+        drivingTimes: origins.map((o, oIdx) =>
+          destinations.map((__, dIdx) => {
+            if (o.travelMode === 'bike') return dIdx === 0 ? 550 : 1900
+            if (o.travelMode === 'transit') return dIdx === 0 ? 700 : 1800
+            return dIdx === 0 ? 300 + oIdx * 20 : 1200
+          })
+        ),
+        source: 'osrm',
+      }
+    },
+  }
+
+  const mixedStartPoints: StartPoint[] = [
+    { id: 'm1', name: 'A', lat: 52.50, lon: 13.30, color: '#ef4444', travelMode: 'drive' },
+    { id: 'm2', name: 'B', lat: 52.50, lon: 13.50, color: '#8b5cf6', travelMode: 'bike' },
+    { id: 'm3', name: 'C', lat: 52.60, lon: 13.40, color: '#ec4899', travelMode: 'transit' },
+  ]
+
+  const mixedCenters = await computeRoadAndDrivingCenters(mixedStartPoints, modeAwareMockProvider)
+  assert(
+    seenModes[0]?.join(',') === 'drive,bike,transit',
+    `Center sweep should preserve per-StartPoint travel modes (got ${seenModes[0]?.join(',')})`
+  )
+  assert(
+    seenModes.length >= 2 && seenModes[1]?.join(',') === 'drive,bike,transit',
+    'Live transit verification pass should preserve per-StartPoint travel modes'
+  )
+
+  const mixedTargets = await evaluateTargetPoints(
+    mixedStartPoints,
+    mockTargets.map((t) => ({ ...t, metrics: { ...t.metrics } })),
+    modeAwareMockProvider,
+    'time'
+  )
+  assert(mixedTargets[0].id === 't-1', 'Balanced target ranks #1 under mixed travel modes')
+  assert(
+    mixedTargets[0].metrics.time.individual[1] === 550 &&
+      mixedTargets[0].metrics.time.individual[2] === 700,
+    'Per-attendee durations reflect individual bike and transit travel times'
+  )
+
+  const mixedDebug = await computeFullDebugMetrics(
+    mixedStartPoints,
+    { air: airCenter, road: mixedCenters.roadCenter, time: mixedCenters.timeCenter },
+    modeAwareMockProvider
+  )
+  assert(
+    mixedDebug.centers.time?.attendeeTrips[1].travelMode === 'bike' &&
+      mixedDebug.centers.time?.attendeeTrips[2].travelMode === 'transit',
+    'Debug metrics should record each attendee travel mode'
+  )
+
   console.log(`\n🎉 All unit verification tests passed successfully!`)
 }
 

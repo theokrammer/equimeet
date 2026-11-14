@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch, nextTick, onBeforeUpdate } from 'vue'
-import { TargetPoint, StartPoint, OptimizationMode } from '../types'
+import { TargetPoint, StartPoint, OptimizationMode, TRAVEL_MODE_LABELS, TravelMode } from '../types'
 import TriShieldIcon from './TriShieldIcon.vue'
 import {
   ChevronDown,
@@ -10,6 +10,9 @@ import {
   RefreshCw,
   MapPin,
   Check,
+  Car,
+  Bike,
+  TrainFront,
 } from 'lucide-vue-next'
 
 const props = defineProps<{
@@ -21,8 +24,13 @@ const props = defineProps<{
   resultsStale?: boolean
   isSearching?: boolean
   hasSearched?: boolean
-  trialActive?: boolean
 }>()
+
+const travelModeIcon = (mode?: TravelMode) => {
+  if (mode === 'bike') return Bike
+  if (mode === 'transit') return TrainFront
+  return Car
+}
 
 const emit = defineEmits<{
   (e: 'select-target', target: TargetPoint): void
@@ -134,12 +142,10 @@ const getGoogleMapsUrl = (t: TargetPoint) =>
 
 const onShareClick = () => {
   emit('share-shortlist')
-  if (props.trialActive) {
-    copiedNotice.value = true
-    setTimeout(() => {
-      copiedNotice.value = false
-    }, 2000)
-  }
+  copiedNotice.value = true
+  setTimeout(() => {
+    copiedNotice.value = false
+  }, 2000)
 }
 </script>
 
@@ -174,11 +180,11 @@ const onShareClick = () => {
             type="button"
             @click="onShareClick"
             class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-white/10 bg-zinc-900 hover:bg-zinc-800 text-xs font-medium text-zinc-200 transition-colors whitespace-nowrap"
-            :title="trialActive ? 'Copy top 3 meetup shortlist' : 'Share shortlist for group voting (Pro trial)'"
+            title="Copy top 3 meetup spots to clipboard"
           >
             <Check v-if="copiedNotice" class="w-3 h-3 text-emerald-400" />
             <Share2 v-else class="w-3 h-3 text-zinc-400" />
-            <span>{{ copiedNotice ? 'Copied' : 'Share & vote' }}</span>
+            <span>{{ copiedNotice ? 'Copied' : 'Share shortlist' }}</span>
           </button>
         </div>
       </div>
@@ -215,7 +221,7 @@ const onShareClick = () => {
           class="px-2 py-1 rounded-md transition-colors whitespace-nowrap font-medium"
           :class="filterMode === 'road' ? 'bg-zinc-800 text-emerald-300' : 'text-zinc-400 hover:text-zinc-200'"
         >
-          Road
+          Route
         </button>
         <button
           type="button"
@@ -223,7 +229,7 @@ const onShareClick = () => {
           class="px-2 py-1 rounded-md transition-colors whitespace-nowrap font-medium"
           :class="filterMode === 'time' ? 'bg-zinc-800 text-amber-300' : 'text-zinc-400 hover:text-zinc-200'"
         >
-          Drive time
+          Travel time
         </button>
       </div>
     </div>
@@ -312,7 +318,7 @@ const onShareClick = () => {
           </span>
           <span class="text-zinc-600" aria-hidden="true">·</span>
           <span :class="target.metrics.road.qualifies ? 'text-emerald-300' : 'text-zinc-400'">
-            {{ formatDistance(target.metrics.road.mean) }} road
+            {{ formatDistance(target.metrics.road.mean) }} route
           </span>
           <span class="text-zinc-600" aria-hidden="true">·</span>
           <span :class="target.metrics.air.qualifies ? 'text-sky-300' : 'text-zinc-500'">
@@ -379,7 +385,7 @@ const onShareClick = () => {
           <div
             v-for="(sp, spIdx) in startPoints"
             :key="sp.id"
-            class="flex items-center justify-between text-xs"
+            class="flex items-center justify-between text-xs gap-2"
           >
             <div class="flex items-center gap-2 min-w-0">
               <span
@@ -387,6 +393,10 @@ const onShareClick = () => {
                 :style="{ backgroundColor: sp.color }"
               ></span>
               <span class="truncate text-zinc-300">{{ sp.name.split(',')[0] }}</span>
+              <span class="inline-flex items-center gap-1 text-[11px] text-zinc-500 shrink-0">
+                <component :is="travelModeIcon(sp.travelMode)" class="w-3 h-3" />
+                <span>{{ TRAVEL_MODE_LABELS[sp.travelMode || 'drive'] }}</span>
+              </span>
             </div>
 
             <div class="flex items-center gap-2 font-mono tabular-nums text-[11px] shrink-0">

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, watch, onUnmounted } from 'vue'
 import L from 'leaflet'
-import { StartPoint, CenterPoint, TargetPoint, OptimizationMode, MODE_COLORS } from '../types'
+import { StartPoint, CenterPoint, TargetPoint, OptimizationMode, MODE_COLORS, TRAVEL_MODE_LABELS } from '../types'
 import { haversineDistance } from '../services/providers/osrm-routing'
 import { MousePointerClick, Maximize2, LocateFixed } from 'lucide-vue-next'
 
@@ -261,9 +261,10 @@ function renderStartPoints() {
       iconAnchor: [15, 15],
     })
 
+    const modeLabel = TRAVEL_MODE_LABELS[sp.travelMode || 'drive']
     const marker = L.marker([sp.lat, sp.lon], { icon: markerIcon }).bindPopup(`
       <div style="font-family: inherit;">
-        <div style="font-size: 11px; text-transform: uppercase; color: #a1a1aa; font-weight: 600;">Location ${idx + 1}</div>
+        <div style="font-size: 11px; text-transform: uppercase; color: #a1a1aa; font-weight: 600;">Location ${idx + 1} · ${escapeHtml(modeLabel)}</div>
         <div style="font-weight: 600; font-size: 13px; color: #fafafa; margin-top: 2px;">${escapeHtml(sp.name)}</div>
         <div style="font-size: 10px; color: #71717a; margin-top: 2px; font-variant-numeric: tabular-nums;">${sp.lat.toFixed(4)}, ${sp.lon.toFixed(4)}</div>
       </div>

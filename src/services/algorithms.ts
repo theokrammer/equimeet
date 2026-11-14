@@ -186,11 +186,18 @@ export async function computeRoadAndDrivingCenters(
   }
 
   const airCenter = computeAirDistanceCenter(startPoints)
-  const origins = startPoints.map((p) => ({ lat: p.lat, lon: p.lon }))
+  const origins = startPoints.map((p) => ({
+    lat: p.lat,
+    lon: p.lon,
+    travelMode: p.travelMode || 'drive',
+  }))
+  const hasTransit = origins.some((o) => o.travelMode === 'transit')
 
   // Pass 1: Global multi-geometry candidate sweep
   const candidates = generateCandidateGrid(startPoints, airCenter)
-  const matrix1 = await routingProvider.getDistanceMatrix(origins, candidates)
+  const matrix1 = await routingProvider.getDistanceMatrix(origins, candidates, {
+    fastCenterSweep: hasTransit,
+  })
 
   const VARIANCE_PENALTY_WEIGHT = 1.25
 
@@ -226,14 +233,62 @@ export async function computeRoadAndDrivingCenters(
   let finalRoadPoint = candidates[bestRoadIdx]
   let finalTimePoint = candidates[bestTimeIdx]
 
-  // Pass 2: Local Refinement Zoom around best candidates
+  let liveEngineSource = matrix1.source
+
+  // Pass 2: Local Refinement Zoom (or live GTFS verification of top candidates when transit is active)
   const avgDist =
     startPoints.reduce(
       (acc, p) => acc + haversineDistance(airCenter.lat, airCenter.lon, p.lat, p.lon),
       0
     ) / startPoints.length
 
-  if (avgDist > 3000) {
+  if (hasTransit) {
+    // Collect up to 4 top unique candidates (road winner, time winner, airCenter, centroid) for live OSM+GTFS verification
+    const verifySet = new Map<string, { lat: number; lon: number }>()
+    const addVerify = (pt: { lat: number; lon: number }) => {
+      const k = `${pt.lat.toFixed(4)},${pt.lon.toFixed(4)}`
+      if (!verifySet.has(k) && verifySet.size < 4) verifySet.set(k, pt)
+    }
+    addVerify(finalRoadPoint)
+    addVerify(finalTimePoint)
+    addVerify({ lat: airCenter.lat, lon: airCenter.lon })
+    const cLat = startPoints.reduce((acc, p) => acc + p.lat, 0) / startPoints.length
+    const cLon = startPoints.reduce((acc, p) => acc + p.lon, 0) / startPoints.length
+    addVerify({ lat: cLat, lon: cLon })
+
+    const verifyPoints = Array.from(verifySet.values())
+    try {
+      const liveMatrix = await routingProvider.getDistanceMatrix(origins, verifyPoints, {
+        fastCenterSweep: false,
+      })
+      if (liveMatrix.source) liveEngineSource = liveMatrix.source
+
+      bestRoadScore = Infinity
+      bestTimeScore = Infinity
+      for (let c = 0; c < verifyPoints.length; c++) {
+        const candidateRoadDists: number[] = []
+        const candidateTimes: number[] = []
+        for (let o = 0; o < origins.length; o++) {
+          candidateRoadDists.push(liveMatrix.roadDistances[o]?.[c] ?? 0)
+          candidateTimes.push(liveMatrix.drivingTimes[o]?.[c] ?? 0)
+        }
+        const roadMetric = calculateMetricStats(candidateRoadDists)
+        const roadScore = roadMetric.mean + VARIANCE_PENALTY_WEIGHT * roadMetric.stdDev
+        if (roadScore < bestRoadScore) {
+          bestRoadScore = roadScore
+          finalRoadPoint = verifyPoints[c]
+        }
+        const timeMetric = calculateMetricStats(candidateTimes)
+        const timeScore = timeMetric.mean + VARIANCE_PENALTY_WEIGHT * timeMetric.stdDev
+        if (timeScore < bestTimeScore) {
+          bestTimeScore = timeScore
+          finalTimePoint = verifyPoints[c]
+        }
+      }
+    } catch (verifyErr) {
+      console.warn('Live transit center verification skipped:', verifyErr)
+    }
+  } else if (avgDist > 3000) {
     const refineDistMeters = Math.max(avgDist * 0.08, 1200)
     const refinePoints: { lat: number; lon: number; targetMode: 'road' | 'time' }[] = []
 
@@ -298,17 +353,17 @@ export async function computeRoadAndDrivingCenters(
       lat: finalRoadPoint.lat,
       lon: finalRoadPoint.lon,
       mode: 'road',
-      label: 'Optimal Road Distance Center',
+      label: 'Optimal Route Distance Center',
       score: bestRoadScore,
     },
     timeCenter: {
       lat: finalTimePoint.lat,
       lon: finalTimePoint.lon,
       mode: 'time',
-      label: 'Optimal Driving Time Center',
+      label: 'Optimal Travel Time Center',
       score: bestTimeScore,
     },
-    engineSource: matrix1.source || 'osrm',
+    engineSource: liveEngineSource || 'osrm',
   }
 }
 
@@ -424,9 +479,9 @@ export async function evaluateTargetPoints(
 
   const effectiveOrigins =
     startPoints.length > 0
-      ? startPoints.map((p) => ({ lat: p.lat, lon: p.lon }))
+      ? startPoints.map((p) => ({ lat: p.lat, lon: p.lon, travelMode: p.travelMode || 'drive' }))
       : fallbackCenter
-        ? [{ lat: fallbackCenter.lat, lon: fallbackCenter.lon }]
+        ? [{ lat: fallbackCenter.lat, lon: fallbackCenter.lon, travelMode: 'drive' as const }]
         : []
 
   if (effectiveOrigins.length === 0) return targetPoints
@@ -485,7 +540,11 @@ export async function computeFullDebugMetrics(
   if (centers.time) activeCentersList.push({ center: centers.time, key: 'time' })
   if (centers.manual) activeCentersList.push({ center: centers.manual, key: 'manual' })
 
-  const origins = startPoints.map((p) => ({ lat: p.lat, lon: p.lon }))
+  const origins = startPoints.map((p) => ({
+    lat: p.lat,
+    lon: p.lon,
+    travelMode: p.travelMode || 'drive',
+  }))
   const destinations = activeCentersList.map((c) => ({ lat: c.center.lat, lon: c.center.lon }))
 
   let matrixResult: { roadDistances: number[][]; drivingTimes: number[][]; source?: 'osrm' | 'fallback' } = {
@@ -530,6 +589,7 @@ export async function computeFullDebugMetrics(
         startPointId: sp.id,
         startPointName: sp.name,
         color: sp.color,
+        travelMode: sp.travelMode || 'drive',
         airDistanceMeters: airDist,
         roadDistanceMeters: roadDist,
         drivingTimeSeconds: driveTime,

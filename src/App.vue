@@ -5,7 +5,9 @@ import {
   CenterPoint,
   TargetPoint,
   OptimizationMode,
+  TravelMode,
   START_POINT_COLORS,
+  TRAVEL_MODE_LABELS,
   FullDebugData,
 } from './types'
 import { OsmGeocodingProvider } from './services/providers/osm-geocoding'
@@ -25,17 +27,14 @@ import SearchControls from './components/SearchControls.vue'
 import TargetPointsList from './components/TargetPointsList.vue'
 import TriShieldIcon from './components/TriShieldIcon.vue'
 import DebugPanel from './components/DebugPanel.vue'
-import TrialModal, { TrialContext } from './components/TrialModal.vue'
 import {
   Map as MapIcon,
   PanelLeft,
   AlertTriangle,
   X,
-  ArrowRight,
-  Check,
+  Activity,
 } from 'lucide-vue-next'
 
-const TRIAL_STORAGE_KEY = 'equimeet_trial'
 const SAVED_GROUP_KEY = 'equimeet_saved_group'
 
 // Active Provider Instances (Pluggable via Adapter Pattern)
@@ -46,6 +45,7 @@ const targetPointProvider = new OverpassPoiProvider()
 // Reactive State
 const startPoints = ref<StartPoint[]>([])
 const activeMode = ref<OptimizationMode>('air')
+const defaultTravelMode = ref<TravelMode>('drive')
 const radiusKm = ref<number>(5)
 const selectedCategory = ref<string>('playground')
 const customQuery = ref<string>('')
@@ -88,66 +88,33 @@ const debugData = ref<FullDebugData | null>(null)
 const debugDirty = ref(true)
 const routingSource = ref<'osrm' | 'fallback'>('osrm')
 const fallbackNoticeDismissed = ref(false)
-
-// Free Trial & Conversion State
-const showTrialModal = ref(false)
-const trialContext = ref<TrialContext>('general')
-const trialState = ref<{ active: boolean; email: string; teamName: string }>({
-  active: false,
-  email: '',
-  teamName: '',
-})
 const savedToast = ref('')
 
-const loadTrialFromStorage = () => {
-  try {
-    const raw = localStorage.getItem(TRIAL_STORAGE_KEY)
-    if (!raw) return
-    const parsed = JSON.parse(raw)
-    if (parsed && typeof parsed.active === 'boolean') {
-      trialState.value = {
-        active: parsed.active,
-        email: typeof parsed.email === 'string' ? parsed.email : '',
-        teamName: typeof parsed.teamName === 'string' ? parsed.teamName : '',
-      }
-    }
-  } catch {
-    // Ignore storage read errors
-  }
+// Computed group travel mode summary ('drive' | 'bike' | 'transit' | 'mixed')
+const groupTravelMode = computed<TravelMode | 'mixed'>(() => {
+  if (startPoints.value.length === 0) return defaultTravelMode.value
+  const modes = new Set(startPoints.value.map((p) => p.travelMode || 'drive'))
+  if (modes.size === 1) return Array.from(modes)[0]
+  return 'mixed'
+})
+
+// Set all starting locations to a single travel mode and remember as default
+const setAllTravelModes = (mode: TravelMode) => {
+  defaultTravelMode.value = mode
+  startPoints.value = startPoints.value.map((pt) => ({
+    ...pt,
+    travelMode: mode,
+  }))
 }
 
-const openTrialModal = (context: TrialContext = 'general') => {
-  trialContext.value = context
-  showTrialModal.value = true
-}
-
-const activateTrial = (payload: { email: string; teamName: string }) => {
-  trialState.value = {
-    active: true,
-    email: payload.email,
-    teamName: payload.teamName,
-  }
-  try {
-    localStorage.setItem(TRIAL_STORAGE_KEY, JSON.stringify(trialState.value))
-  } catch {
-    // Ignore storage write errors
-  }
-}
-
-const resetTrial = () => {
-  trialState.value = { active: false, email: '', teamName: '' }
-  try {
-    localStorage.removeItem(TRIAL_STORAGE_KEY)
-  } catch {
-    // Ignore storage remove errors
-  }
+// Update travel mode for an individual startPoint
+const updateStartPointMode = ({ id, travelMode }: { id: string; travelMode: TravelMode }) => {
+  startPoints.value = startPoints.value.map((pt) =>
+    pt.id === id ? { ...pt, travelMode } : pt
+  )
 }
 
 const handleSaveGroup = () => {
-  if (!trialState.value.active) {
-    openTrialModal('save-group')
-    return
-  }
   try {
     localStorage.setItem(SAVED_GROUP_KEY, JSON.stringify(startPoints.value))
   } catch {
@@ -160,16 +127,19 @@ const handleSaveGroup = () => {
 }
 
 const handleShareShortlist = async () => {
-  if (!trialState.value.active) {
-    openTrialModal('share')
-    return
-  }
   const top3 = targetPoints.value.slice(0, 3)
   const lines = top3.map((t, idx) => {
     const avgMins = Math.round(t.metrics.time.mean / 60)
     const avgKm = (t.metrics.road.mean / 1000).toFixed(1)
     const gmaps = `https://www.google.com/maps/search/?api=1&query=${t.lat},${t.lon}`
-    return `${idx + 1}. ${t.name} (${t.category}) — ${avgMins}m avg · ${avgKm} km road\n   ${gmaps}`
+    const modesSummary = startPoints.value
+      .map((sp, spIdx) => {
+        const mins = Math.round((t.metrics.time.individual[spIdx] || 0) / 60)
+        const modeName = TRAVEL_MODE_LABELS[sp.travelMode || 'drive']
+        return `${sp.name.split(',')[0]} (${modeName}): ${mins}m`
+      })
+      .join(' · ')
+    return `${idx + 1}. ${t.name} (${t.category}) — ${avgMins}m avg · ${avgKm} km route\n   ${modesSummary}\n   ${gmaps}`
   })
   const summary = `EquiMeet Top Spots (${startPoints.value.length} attendees):\n\n${lines.join('\n\n')}`
   try {
@@ -189,10 +159,12 @@ const updateRoutingSource = (source?: 'osrm' | 'fallback') => {
 
 const mapViewRef = ref<InstanceType<typeof MapView> | null>(null)
 
-// Stale-search detection
+// Stale-search detection (tracks coordinates, travel modes, radius, category, and custom query)
 const lastSearchSignature = ref<string>('')
 const currentSearchSignature = computed(() => {
-  const pts = startPoints.value.map((p) => `${p.lat.toFixed(4)},${p.lon.toFixed(4)}`).join(';')
+  const pts = startPoints.value
+    .map((p) => `${p.lat.toFixed(4)},${p.lon.toFixed(4)},${p.travelMode || 'drive'}`)
+    .join(';')
   const manualSig =
     activeMode.value === 'manual' && manualCenter.value
       ? `${manualCenter.value.lat.toFixed(4)},${manualCenter.value.lon.toFixed(4)}`
@@ -284,7 +256,7 @@ const clearAllTargetPoints = () => {
   lastSearchSignature.value = ''
 }
 
-// Recompute centers whenever start points change
+// Recompute centers whenever start points or their travel modes change
 watch(
   startPoints,
   async (newPoints) => {
@@ -305,7 +277,7 @@ watch(
     airCenter.value = computeAirDistanceCenter(newPoints)
     isCalculatingCenters.value.air = false
 
-    // 2. Road Distance and Driving Time Centers (Grid search with OSRM)
+    // 2. Route Distance and Travel Time Centers (Multi-modal OSRM / OSM Bike / Transitous GTFS)
     isCalculatingCenters.value.road = true
     isCalculatingCenters.value.time = true
     try {
@@ -319,9 +291,9 @@ watch(
       updateRoutingSource(engineSource)
     } catch (err) {
       if (currentSeq !== calculationSeq) return
-      console.warn('Failed computing road/time centers, falling back to air center:', err)
-      roadCenter.value = { ...airCenter.value, mode: 'road', label: 'Road Center (Air approx)' }
-      timeCenter.value = { ...airCenter.value, mode: 'time', label: 'Driving Time Center (Air approx)' }
+      console.warn('Failed computing route/time centers, falling back to air center:', err)
+      roadCenter.value = { ...airCenter.value, mode: 'road', label: 'Route Center (Air approx)' }
+      timeCenter.value = { ...airCenter.value, mode: 'time', label: 'Travel Time Center (Air approx)' }
       updateRoutingSource('fallback')
     } finally {
       if (currentSeq === calculationSeq) {
@@ -400,15 +372,18 @@ watch(activeMode, (newMode) => {
   }
 })
 
-// Add a Start-Point
+// Add a Start-Point using the current defaultTravelMode
 const addStartPoint = (pointData: Omit<StartPoint, 'id' | 'color'>) => {
   const nextColor = START_POINT_COLORS[startPoints.value.length % START_POINT_COLORS.length]
+  const fallbackMode: TravelMode =
+    groupTravelMode.value === 'mixed' ? defaultTravelMode.value : groupTravelMode.value
   const newPt: StartPoint = {
     id: `pt-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
     name: pointData.name,
     lat: pointData.lat,
     lon: pointData.lon,
     color: nextColor,
+    travelMode: pointData.travelMode || fallbackMode,
   }
   startPoints.value.push(newPt)
 }
@@ -529,6 +504,7 @@ const loadSampleGroup = (preset: 'berlin' | 'team' = 'berlin') => {
         lat: 52.5219,
         lon: 13.4132,
         color: START_POINT_COLORS[0],
+        travelMode: 'transit',
       },
       {
         id: 'team-2',
@@ -536,6 +512,7 @@ const loadSampleGroup = (preset: 'berlin' | 'team' = 'berlin') => {
         lat: 52.5206,
         lon: 13.2956,
         color: START_POINT_COLORS[1],
+        travelMode: 'drive',
       },
       {
         id: 'team-3',
@@ -543,6 +520,7 @@ const loadSampleGroup = (preset: 'berlin' | 'team' = 'berlin') => {
         lat: 52.4735,
         lon: 13.4022,
         color: START_POINT_COLORS[2],
+        travelMode: 'bike',
       },
       {
         id: 'team-4',
@@ -550,6 +528,7 @@ const loadSampleGroup = (preset: 'berlin' | 'team' = 'berlin') => {
         lat: 52.5486,
         lon: 13.4285,
         color: START_POINT_COLORS[3],
+        travelMode: 'transit',
       },
     ]
     return
@@ -562,6 +541,7 @@ const loadSampleGroup = (preset: 'berlin' | 'team' = 'berlin') => {
       lat: 52.5219,
       lon: 13.4132,
       color: START_POINT_COLORS[0],
+      travelMode: 'drive',
     },
     {
       id: 'sample-2',
@@ -569,6 +549,7 @@ const loadSampleGroup = (preset: 'berlin' | 'team' = 'berlin') => {
       lat: 52.5206,
       lon: 13.2956,
       color: START_POINT_COLORS[1],
+      travelMode: 'drive',
     },
     {
       id: 'sample-3',
@@ -576,13 +557,31 @@ const loadSampleGroup = (preset: 'berlin' | 'team' = 'berlin') => {
       lat: 52.4735,
       lon: 13.4022,
       color: START_POINT_COLORS[2],
+      travelMode: 'drive',
     },
   ]
 }
 
 onMounted(async () => {
-  loadTrialFromStorage()
-  loadSampleGroup('berlin')
+  // Restore saved group if present, otherwise load Berlin sample
+  let restored = false
+  try {
+    const raw = localStorage.getItem(SAVED_GROUP_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed) && parsed.length >= 2) {
+        startPoints.value = parsed
+        restored = true
+      }
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+
+  if (!restored) {
+    loadSampleGroup('berlin')
+  }
+
   await nextTick()
   if (activeCenter.value && !hasSearched.value) {
     executeSearch()
@@ -606,28 +605,23 @@ onMounted(async () => {
       <nav class="hidden sm:flex items-center gap-6 text-xs font-medium">
         <button
           type="button"
-          @click="showDebugPanel = false; showTrialModal = false"
-          class="text-white transition-colors"
+          @click="showDebugPanel = false"
+          class="transition-colors"
+          :class="!showDebugPanel ? 'text-white' : 'text-zinc-400 hover:text-white'"
         >
           Workspace
         </button>
         <button
           type="button"
           @click="openDebugPanel"
-          class="text-zinc-400 hover:text-white transition-colors"
+          class="transition-colors"
+          :class="showDebugPanel ? 'text-white' : 'text-zinc-400 hover:text-white'"
         >
-          Algorithm
-        </button>
-        <button
-          type="button"
-          @click="openTrialModal('pricing')"
-          class="text-zinc-400 hover:text-white transition-colors"
-        >
-          Pricing
+          Algorithm &amp; Matrix
         </button>
       </nav>
 
-      <!-- Zone 3: Mobile View Switcher + 1 Primary Trial CTA -->
+      <!-- Zone 3: Mobile View Switcher + Diagnostics Action -->
       <div class="flex items-center gap-2 shrink-0">
         <div class="flex sm:hidden rounded-lg border border-white/[0.08] bg-zinc-900 p-0.5 text-xs">
           <button
@@ -651,28 +645,18 @@ onMounted(async () => {
         </div>
 
         <button
-          v-if="trialState.active"
           type="button"
-          @click="openTrialModal('general')"
-          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-white/15 text-xs font-medium text-zinc-100 transition-colors whitespace-nowrap"
+          @click="openDebugPanel"
+          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-white/[0.08] text-xs font-medium text-zinc-200 transition-colors whitespace-nowrap"
+          title="Inspect travel matrix and algorithm fairness metrics"
         >
-          <Check class="w-3.5 h-3.5 text-emerald-400" />
-          <span>Pro Trial · 14d</span>
-        </button>
-
-        <button
-          v-else
-          type="button"
-          @click="openTrialModal('general')"
-          class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-white text-zinc-950 hover:bg-zinc-200 text-xs font-semibold transition-colors whitespace-nowrap"
-        >
-          <span>Start free trial</span>
-          <ArrowRight class="w-3.5 h-3.5" />
+          <Activity class="w-3.5 h-3.5 text-zinc-400" />
+          <span class="hidden sm:inline">Travel matrix</span>
         </button>
       </div>
     </header>
 
-    <!-- Subtle OSRM Fallback Status Banner -->
+    <!-- Subtle Routing Fallback Status Banner -->
     <div
       v-if="routingSource === 'fallback' && !fallbackNoticeDismissed"
       class="bg-amber-950/50 border-b border-amber-500/25 px-4 py-1.5 flex items-center justify-between gap-3 text-xs text-amber-200 z-20 shrink-0"
@@ -680,7 +664,7 @@ onMounted(async () => {
       <div class="flex items-center gap-2 min-w-0">
         <AlertTriangle class="w-3.5 h-3.5 text-amber-400 shrink-0" />
         <span class="truncate">
-          Live road routing is temporarily unavailable — using geometric road and drive-time estimates.
+          Live routing is temporarily unavailable — using geometric route and travel-time estimates.
         </span>
       </div>
       <div class="flex items-center gap-2 shrink-0">
@@ -715,10 +699,10 @@ onMounted(async () => {
             :start-points="startPoints"
             :geocoding-provider="geocodingProvider"
             :is-adding-on-map="isAddingStartPoint"
-            :trial-active="trialState.active"
             :saved-toast="savedToast"
             @add-point="addStartPoint"
             @remove-point="removeStartPoint"
+            @update-point-mode="updateStartPointMode"
             @center-point="centerOnPoint"
             @load-sample="loadSampleGroup"
             @clear-all="clearAllStartPoints"
@@ -730,6 +714,7 @@ onMounted(async () => {
 
           <SearchControls
             :mode="activeMode"
+            :travel-mode="groupTravelMode"
             :visible-centers="visibleCenters"
             :radius-km="radiusKm"
             :selected-category="selectedCategory"
@@ -742,6 +727,7 @@ onMounted(async () => {
             :is-setting-manual-center="isSettingManualCenter"
             :geocoding-provider="geocodingProvider"
             @update:mode="selectMode"
+            @update:travel-mode="setAllTravelModes"
             @toggle-ring="toggleRingVisibility"
             @update:radius-km="radiusKm = $event"
             @update:selected-category="selectedCategory = $event"
@@ -750,7 +736,6 @@ onMounted(async () => {
             @set-manual-center="setManualCenter"
             @reset-manual-center="resetManualCenterToGroupCenter"
             @toggle-map-placement="toggleMapPlacement"
-            @open-transit-trial="openTrialModal('transit')"
           />
         </div>
 
@@ -764,7 +749,6 @@ onMounted(async () => {
           :results-stale="resultsStale"
           :is-searching="isSearching"
           :has-searched="hasSearched"
-          :trial-active="trialState.active"
           @select-target="selectTarget"
           @hover-target="hoveredTargetId = $event"
           @clear-targets="clearAllTargetPoints"
@@ -809,17 +793,6 @@ onMounted(async () => {
       :active-mode="activeMode"
       :is-loading="isDebugLoading"
       @close="showDebugPanel = false"
-    />
-
-    <!-- Free Trial & Pricing Conversion Modal -->
-    <TrialModal
-      :show="showTrialModal"
-      :context="trialContext"
-      :trial-active="trialState.active"
-      :trial-email="trialState.email"
-      @close="showTrialModal = false"
-      @activate-trial="activateTrial"
-      @reset-trial="resetTrial"
     />
   </div>
 </template>

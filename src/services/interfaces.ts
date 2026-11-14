@@ -1,4 +1,4 @@
-import { StartPoint, TargetPoint } from '../types'
+import { StartPoint, TargetPoint, TravelMode } from '../types'
 
 /**
  * Geocoding Provider Interface
@@ -16,6 +16,17 @@ export interface GeocodingProvider {
   reverse(lat: number, lon: number, signal?: AbortSignal): Promise<string>
 }
 
+export interface RoutingOrigin {
+  lat: number
+  lon: number
+  travelMode?: TravelMode
+}
+
+export interface RoutingMatrixOptions {
+  /** Skip per-pair GTFS /plan calls on large candidate grids; use fast network approximations instead */
+  fastCenterSweep?: boolean
+}
+
 /**
  * Routing Provider Interface
  * Calculates distance and travel duration matrices between origins and destinations.
@@ -26,8 +37,9 @@ export interface RoutingProvider {
    * rows: origins, cols: destinations
    */
   getDistanceMatrix(
-    origins: { lat: number; lon: number }[],
-    destinations: { lat: number; lon: number }[]
+    origins: RoutingOrigin[],
+    destinations: { lat: number; lon: number }[],
+    options?: RoutingMatrixOptions
   ): Promise<{
     roadDistances: number[][] // in meters
     drivingTimes: number[][]  // in seconds

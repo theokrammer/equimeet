@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted } from 'vue'
-import { StartPoint, START_POINT_COLORS } from '../types'
+import { StartPoint, START_POINT_COLORS, TravelMode, TRAVEL_MODE_LABELS } from '../types'
 import { GeocodingProvider } from '../services/interfaces'
 import {
   Search,
@@ -11,25 +11,34 @@ import {
   MousePointerClick,
   Bookmark,
   ChevronDown,
+  Car,
+  Bike,
+  TrainFront,
 } from 'lucide-vue-next'
 
 const props = defineProps<{
   startPoints: StartPoint[]
   geocodingProvider: GeocodingProvider
   isAddingOnMap?: boolean
-  trialActive?: boolean
   savedToast?: string
 }>()
 
 const emit = defineEmits<{
   (e: 'add-point', point: Omit<StartPoint, 'id' | 'color'>): void
   (e: 'remove-point', id: string): void
+  (e: 'update-point-mode', payload: { id: string; travelMode: TravelMode }): void
   (e: 'center-point', point: StartPoint): void
   (e: 'load-sample', preset?: 'berlin' | 'team'): void
   (e: 'clear-all'): void
   (e: 'toggle-add-on-map'): void
   (e: 'save-group'): void
 }>()
+
+const travelModeOptions: { id: TravelMode; label: string; icon: typeof Car }[] = [
+  { id: 'drive', label: 'Drive', icon: Car },
+  { id: 'bike', label: 'Bike', icon: Bike },
+  { id: 'transit', label: 'Transit', icon: TrainFront },
+]
 
 const panelRef = ref<HTMLElement | null>(null)
 const showLocationsDropdown = ref(false)
@@ -178,7 +187,7 @@ const centerPoint = (point: StartPoint) => {
           type="button"
           @click="emit('save-group')"
           class="inline-flex items-center gap-1 text-zinc-400 hover:text-white transition-colors whitespace-nowrap"
-          :title="trialActive ? 'Save this attendee group' : 'Save group (Pro trial)'"
+          title="Save current locations locally"
         >
           <Bookmark class="w-3 h-3" />
           <span>{{ savedToast || 'Save' }}</span>
@@ -222,13 +231,13 @@ const centerPoint = (point: StartPoint) => {
         No starting locations yet. Search an address below, pick on map, or load a preset.
       </div>
 
-      <div v-else class="max-h-56 overflow-y-auto divide-y divide-white/[0.06]">
+      <div v-else class="max-h-64 overflow-y-auto divide-y divide-white/[0.06]">
         <div
           v-for="(point, idx) in startPoints"
           :key="point.id"
-          class="flex items-center justify-between px-3 py-2 hover:bg-zinc-800/70 transition-colors"
+          class="flex items-center justify-between gap-2 px-3 py-2 hover:bg-zinc-800/70 transition-colors"
         >
-          <div class="flex items-center gap-2.5 min-w-0">
+          <div class="flex items-center gap-2 min-w-0 flex-1">
             <span
               class="w-5 h-5 rounded-full flex items-center justify-center text-[11px] font-mono font-semibold text-white shrink-0"
               :style="{ backgroundColor: point.color || START_POINT_COLORS[idx % START_POINT_COLORS.length] }"
@@ -240,7 +249,29 @@ const centerPoint = (point: StartPoint) => {
             </span>
           </div>
 
-          <div class="flex items-center gap-1 shrink-0 ml-2">
+          <div class="flex items-center gap-1 shrink-0">
+            <!-- Per-Location Travel Mode Selector -->
+            <div
+              class="flex items-center p-0.5 rounded-md bg-zinc-950 border border-white/[0.08]"
+              :title="`Travel mode: ${TRAVEL_MODE_LABELS[point.travelMode || 'drive']}`"
+            >
+              <button
+                v-for="tm in travelModeOptions"
+                :key="tm.id"
+                type="button"
+                @click="emit('update-point-mode', { id: point.id, travelMode: tm.id })"
+                class="p-1 rounded transition-colors"
+                :class="
+                  (point.travelMode || 'drive') === tm.id
+                    ? 'bg-zinc-800 text-white'
+                    : 'text-zinc-500 hover:text-zinc-300'
+                "
+                :title="`Set ${point.name.split(',')[0]} to ${tm.label}`"
+              >
+                <component :is="tm.icon" class="w-3 h-3" />
+              </button>
+            </div>
+
             <button
               type="button"
               @click="centerPoint(point)"

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
-import { FullDebugData, OptimizationMode } from '../types'
+import { FullDebugData, OptimizationMode, TRAVEL_MODE_LABELS } from '../types'
 import {
   X,
   Gauge,
@@ -47,13 +47,13 @@ const engineBadge = computed(() => {
   const source = props.debugData?.centers.road?.engineSource || props.debugData?.centers.time?.engineSource
   if (source === 'osrm') {
     return {
-      text: 'OSRM Live Road Server',
+      text: 'Live OSM + GTFS Routing',
       color: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
       icon: CheckCircle2,
     }
   }
   return {
-    text: 'Geometric Road Network Model',
+    text: 'Geometric Multi-Mode Estimates',
     color: 'bg-amber-500/20 text-amber-300 border-amber-500/30',
     icon: AlertTriangle,
   }
@@ -179,7 +179,7 @@ const engineBadge = computed(() => {
             <table class="w-full text-left text-xs border-collapse">
               <thead>
                 <tr class="bg-zinc-900 text-zinc-400 border-b border-white/[0.08] text-[11px] uppercase tracking-wider font-medium">
-                  <th class="py-3 px-4">Location</th>
+                  <th class="py-3 px-4">Location &amp; Mode</th>
                   <th class="py-3 px-3 text-center text-sky-300 border-l border-white/[0.06]">
                     <div class="flex items-center justify-center gap-1.5">
                       <span class="w-2 h-2 rounded-full bg-sky-400"></span>
@@ -190,14 +190,14 @@ const engineBadge = computed(() => {
                   <th class="py-3 px-3 text-center text-emerald-300 border-l border-white/[0.06]">
                     <div class="flex items-center justify-center gap-1.5">
                       <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
-                      <span>Road</span>
+                      <span>Route</span>
                       <span v-if="activeMode === 'road'" class="text-[10px] text-white font-semibold">(Active)</span>
                     </div>
                   </th>
                   <th class="py-3 px-3 text-center text-amber-300 border-l border-white/[0.06]">
                     <div class="flex items-center justify-center gap-1.5">
                       <span class="w-2 h-2 rounded-full bg-amber-400"></span>
-                      <span>Drive Time</span>
+                      <span>Travel Time</span>
                       <span v-if="activeMode === 'time'" class="text-[10px] text-white font-semibold">(Active)</span>
                     </div>
                   </th>
@@ -216,14 +216,19 @@ const engineBadge = computed(() => {
                   :key="row.startPointId"
                   class="hover:bg-zinc-900/80 transition-colors"
                 >
-                  <td class="py-3 px-4 font-medium flex items-center gap-2">
-                    <span
-                      class="w-2.5 h-2.5 rounded-full shrink-0"
-                      :style="{ backgroundColor: row.color }"
-                    ></span>
-                    <span class="truncate max-w-[180px] sm:max-w-[220px] text-zinc-200" :title="row.startPointName">
-                      {{ row.startPointName }}
-                    </span>
+                  <td class="py-3 px-4 font-medium">
+                    <div class="flex items-center gap-2">
+                      <span
+                        class="w-2.5 h-2.5 rounded-full shrink-0"
+                        :style="{ backgroundColor: row.color }"
+                      ></span>
+                      <span class="truncate max-w-[160px] sm:max-w-[200px] text-zinc-200" :title="row.startPointName">
+                        {{ row.startPointName }}
+                      </span>
+                      <span class="text-[10px] font-mono text-zinc-400 shrink-0">
+                        · {{ TRAVEL_MODE_LABELS[debugData.startPoints.find((s) => s.id === row.startPointId)?.travelMode || 'drive'] }}
+                      </span>
+                    </div>
                   </td>
 
                   <td class="py-2.5 px-3 text-center border-l border-white/[0.06] font-mono tabular-nums text-[11px]">
@@ -482,10 +487,10 @@ const engineBadge = computed(() => {
                 <strong class="text-sky-300">Air Distance Center:</strong> Uses Weiszfeld's iterative algorithm to find the Fermat-Weber geometric median minimizing straight-line Haversine distance.
               </li>
               <li>
-                <strong class="text-emerald-300">Road Distance &amp; Drive Time Centers:</strong> Evaluates up to 32 multi-geometry candidates (geometric median, centroid, pairwise midpoints, trisections, and radial rings) via the OSRM routing matrix, followed by a local refinement ring around the winning locations.
+                <strong class="text-emerald-300">Route Distance &amp; Travel Time Centers:</strong> Evaluates up to 32 multi-geometry candidates using each location's chosen travel mode: OSRM driving matrices for cars, OSM Bike / Valhalla matrices for cyclists, and Transitous (MOTIS + GTFS + OSM walk) itineraries for public transit.
               </li>
               <li>
-                <strong class="text-amber-300">Road Hierarchy &amp; Speeds:</strong> OSRM driving time accounts for road speed classes and intersection penalties, so Drive Time often shifts toward motorway corridors even when Road Distance is slightly longer.
+                <strong class="text-amber-300">Mixed-Mode Fairness:</strong> When attendees mix Drive, Bike, and Transit, every origin is routed in its own network graph so the Travel Time center naturally shifts toward transit hubs or bike corridors when needed.
               </li>
             </ul>
           </div>
