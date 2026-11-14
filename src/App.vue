@@ -1,13 +1,11 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, watch, nextTick } from 'vue'
 import {
   StartPoint,
   CenterPoint,
   TargetPoint,
   OptimizationMode,
   START_POINT_COLORS,
-  MODE_COLORS,
-  MODE_LABELS,
   FullDebugData,
 } from './types'
 import { OsmGeocodingProvider } from './services/providers/osm-geocoding'
@@ -17,6 +15,7 @@ import {
   computeAirDistanceCenter,
   computeRoadAndDrivingCenters,
   evaluateTargetPoints,
+  reweightTargetPoints,
   computeFullDebugMetrics,
 } from './services/algorithms'
 
@@ -26,17 +25,18 @@ import SearchControls from './components/SearchControls.vue'
 import TargetPointsList from './components/TargetPointsList.vue'
 import TriShieldIcon from './components/TriShieldIcon.vue'
 import DebugPanel from './components/DebugPanel.vue'
+import TrialModal, { TrialContext } from './components/TrialModal.vue'
 import {
-  Compass,
-  MapPin,
-  ListFilter,
-  Sliders,
-  Sparkles,
-  Info,
-  Loader2,
-  Trash2,
-  Activity,
+  Map as MapIcon,
+  PanelLeft,
+  AlertTriangle,
+  X,
+  ArrowRight,
+  Check,
 } from 'lucide-vue-next'
+
+const TRIAL_STORAGE_KEY = 'equimeet_trial'
+const SAVED_GROUP_KEY = 'equimeet_saved_group'
 
 // Active Provider Instances (Pluggable via Adapter Pattern)
 const geocodingProvider = new OsmGeocodingProvider()
@@ -55,10 +55,11 @@ const roadCenter = ref<CenterPoint | null>(null)
 const timeCenter = ref<CenterPoint | null>(null)
 const manualCenter = ref<CenterPoint | null>(null)
 
-// Flag when user is actively clicking the map to reposition the manual center
+// Interactive Map Placement Flags
 const isSettingManualCenter = ref<boolean>(false)
+const isAddingStartPoint = ref<boolean>(false)
 
-// Simultaneous Center Visibility Flags
+// Simultaneous Center Ring Visibility Flags (all 4 preserved)
 const visibleCenters = ref<{ air: boolean; road: boolean; time: boolean; manual: boolean }>({
   air: true,
   road: true,
@@ -75,14 +76,132 @@ const isCalculatingCenters = ref<{ air: boolean; road: boolean; time: boolean }>
 
 const targetPoints = ref<TargetPoint[]>([])
 const selectedTargetId = ref<string | null>(null)
+const hoveredTargetId = ref<string | null>(null)
 const isSearching = ref(false)
-const activeTab = ref<'setup' | 'results'>('setup')
+const hasSearched = ref(false)
+const mobileView = ref<'panel' | 'map'>('panel')
 
-// Debug & Metrics Panel State
+// Debug & Metrics Panel State (computed lazily on open)
 const showDebugPanel = ref(false)
+const isDebugLoading = ref(false)
 const debugData = ref<FullDebugData | null>(null)
+const debugDirty = ref(true)
+const routingSource = ref<'osrm' | 'fallback'>('osrm')
+const fallbackNoticeDismissed = ref(false)
+
+// Free Trial & Conversion State
+const showTrialModal = ref(false)
+const trialContext = ref<TrialContext>('general')
+const trialState = ref<{ active: boolean; email: string; teamName: string }>({
+  active: false,
+  email: '',
+  teamName: '',
+})
+const savedToast = ref('')
+
+const loadTrialFromStorage = () => {
+  try {
+    const raw = localStorage.getItem(TRIAL_STORAGE_KEY)
+    if (!raw) return
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed.active === 'boolean') {
+      trialState.value = {
+        active: parsed.active,
+        email: typeof parsed.email === 'string' ? parsed.email : '',
+        teamName: typeof parsed.teamName === 'string' ? parsed.teamName : '',
+      }
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+}
+
+const openTrialModal = (context: TrialContext = 'general') => {
+  trialContext.value = context
+  showTrialModal.value = true
+}
+
+const activateTrial = (payload: { email: string; teamName: string }) => {
+  trialState.value = {
+    active: true,
+    email: payload.email,
+    teamName: payload.teamName,
+  }
+  try {
+    localStorage.setItem(TRIAL_STORAGE_KEY, JSON.stringify(trialState.value))
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+const resetTrial = () => {
+  trialState.value = { active: false, email: '', teamName: '' }
+  try {
+    localStorage.removeItem(TRIAL_STORAGE_KEY)
+  } catch {
+    // Ignore storage remove errors
+  }
+}
+
+const handleSaveGroup = () => {
+  if (!trialState.value.active) {
+    openTrialModal('save-group')
+    return
+  }
+  try {
+    localStorage.setItem(SAVED_GROUP_KEY, JSON.stringify(startPoints.value))
+  } catch {
+    // Ignore storage write errors
+  }
+  savedToast.value = 'Saved'
+  setTimeout(() => {
+    savedToast.value = ''
+  }, 2000)
+}
+
+const handleShareShortlist = async () => {
+  if (!trialState.value.active) {
+    openTrialModal('share')
+    return
+  }
+  const top3 = targetPoints.value.slice(0, 3)
+  const lines = top3.map((t, idx) => {
+    const avgMins = Math.round(t.metrics.time.mean / 60)
+    const avgKm = (t.metrics.road.mean / 1000).toFixed(1)
+    const gmaps = `https://www.google.com/maps/search/?api=1&query=${t.lat},${t.lon}`
+    return `${idx + 1}. ${t.name} (${t.category}) — ${avgMins}m avg · ${avgKm} km road\n   ${gmaps}`
+  })
+  const summary = `EquiMeet Top Spots (${startPoints.value.length} attendees):\n\n${lines.join('\n\n')}`
+  try {
+    await navigator.clipboard?.writeText(summary)
+  } catch {
+    // Clipboard unavailable in insecure contexts
+  }
+}
+
+const updateRoutingSource = (source?: 'osrm' | 'fallback') => {
+  const next = source || routingProvider.lastSource || 'osrm'
+  if (next === 'fallback' && routingSource.value !== 'fallback') {
+    fallbackNoticeDismissed.value = false
+  }
+  routingSource.value = next
+}
 
 const mapViewRef = ref<InstanceType<typeof MapView> | null>(null)
+
+// Stale-search detection
+const lastSearchSignature = ref<string>('')
+const currentSearchSignature = computed(() => {
+  const pts = startPoints.value.map((p) => `${p.lat.toFixed(4)},${p.lon.toFixed(4)}`).join(';')
+  const manualSig =
+    activeMode.value === 'manual' && manualCenter.value
+      ? `${manualCenter.value.lat.toFixed(4)},${manualCenter.value.lon.toFixed(4)}`
+      : ''
+  return `${radiusKm.value}|${selectedCategory.value}|${customQuery.value.trim()}|${pts}|${manualSig}`
+})
+const resultsStale = computed(
+  () => targetPoints.value.length > 0 && lastSearchSignature.value !== '' && lastSearchSignature.value !== currentSearchSignature.value
+)
 
 // Current active center based on selected mode
 const activeCenter = computed(() => {
@@ -100,33 +219,44 @@ const allCenters = computed(() => ({
   manual: manualCenter.value,
 }))
 
-// Open Debug Panel and ensure fresh metrics
+// Select active mode (and ensure its ring is visible)
+const selectMode = (mode: OptimizationMode) => {
+  activeMode.value = mode
+  visibleCenters.value[mode] = true
+}
+
+// Toggle ring visibility independently without mutating activeMode
+const toggleRingVisibility = (mode: OptimizationMode) => {
+  visibleCenters.value[mode] = !visibleCenters.value[mode]
+}
+
+// Open Algorithm & Matrix Modal and compute metrics lazily if dirty
 const openDebugPanel = async () => {
-  if (startPoints.value.length >= 2) {
+  showDebugPanel.value = true
+  if (startPoints.value.length >= 2 && (debugDirty.value || !debugData.value)) {
+    isDebugLoading.value = true
     try {
       debugData.value = await computeFullDebugMetrics(
         startPoints.value,
         allCenters.value,
         routingProvider
       )
+      debugDirty.value = false
+      updateRoutingSource(
+        debugData.value.centers.road?.engineSource || debugData.value.centers.time?.engineSource
+      )
     } catch (err) {
       console.warn('Error computing debug metrics:', err)
+    } finally {
+      isDebugLoading.value = false
     }
-  }
-  showDebugPanel.value = true
-}
-
-// Toggle visibility of specific center and its radius on map
-const toggleCenter = (mode: OptimizationMode) => {
-  if (!visibleCenters.value[mode]) {
-    visibleCenters.value[mode] = true
-    activeMode.value = mode
-  } else {
-    visibleCenters.value[mode] = false
   }
 }
 
 let calculationSeq = 0
+let searchSeq = 0
+let searchController: AbortController | null = null
+let mapAddSeq = 0
 
 // Clear all Start-Points
 const clearAllStartPoints = () => {
@@ -137,9 +267,12 @@ const clearAllStartPoints = () => {
   timeCenter.value = null
   manualCenter.value = null
   isSettingManualCenter.value = false
+  isAddingStartPoint.value = false
   targetPoints.value = []
   selectedTargetId.value = null
+  hoveredTargetId.value = null
   debugData.value = null
+  debugDirty.value = true
   isCalculatingCenters.value = { air: false, road: false, time: false }
 }
 
@@ -147,6 +280,8 @@ const clearAllStartPoints = () => {
 const clearAllTargetPoints = () => {
   targetPoints.value = []
   selectedTargetId.value = null
+  hoveredTargetId.value = null
+  lastSearchSignature.value = ''
 }
 
 // Recompute centers whenever start points change
@@ -154,6 +289,7 @@ watch(
   startPoints,
   async (newPoints) => {
     const currentSeq = ++calculationSeq
+    debugDirty.value = true
 
     if (newPoints.length < 2) {
       airCenter.value = null
@@ -173,36 +309,25 @@ watch(
     isCalculatingCenters.value.road = true
     isCalculatingCenters.value.time = true
     try {
-      const { roadCenter: rc, timeCenter: tc } = await computeRoadAndDrivingCenters(
+      const { roadCenter: rc, timeCenter: tc, engineSource } = await computeRoadAndDrivingCenters(
         newPoints,
         routingProvider
       )
       if (currentSeq !== calculationSeq) return
       roadCenter.value = rc
       timeCenter.value = tc
+      updateRoutingSource(engineSource)
     } catch (err) {
       if (currentSeq !== calculationSeq) return
       console.warn('Failed computing road/time centers, falling back to air center:', err)
       roadCenter.value = { ...airCenter.value, mode: 'road', label: 'Road Center (Air approx)' }
       timeCenter.value = { ...airCenter.value, mode: 'time', label: 'Driving Time Center (Air approx)' }
+      updateRoutingSource('fallback')
     } finally {
       if (currentSeq === calculationSeq) {
         isCalculatingCenters.value.road = false
         isCalculatingCenters.value.time = false
       }
-    }
-
-    // 3. Compute detailed diagnostics and attendee travel metrics matrix
-    try {
-      const metrics = await computeFullDebugMetrics(
-        newPoints,
-        allCenters.value,
-        routingProvider
-      )
-      if (currentSeq !== calculationSeq) return
-      debugData.value = metrics
-    } catch (debugErr) {
-      console.warn('Failed calculating debug metrics:', debugErr)
     }
   },
   { deep: true }
@@ -215,24 +340,19 @@ const setManualCenter = async (coords: { lat: number; lon: number }, name?: stri
     try {
       label = await geocodingProvider.reverse(coords.lat, coords.lon)
     } catch {
-      label = 'Manual Center Point'
+      label = 'Custom Center'
     }
   }
   manualCenter.value = {
     lat: coords.lat,
     lon: coords.lon,
     mode: 'manual',
-    label: label || 'Manual Center Point',
+    label: label || 'Custom Center',
   }
   activeMode.value = 'manual'
   visibleCenters.value.manual = true
   isSettingManualCenter.value = false
-
-  if (debugData.value && startPoints.value.length >= 2) {
-    computeFullDebugMetrics(startPoints.value, allCenters.value, routingProvider)
-      .then((data) => { debugData.value = data })
-      .catch(() => {})
-  }
+  debugDirty.value = true
 }
 
 // Reset manual center to the group center (air center or centroid)
@@ -246,19 +366,37 @@ const resetManualCenterToGroupCenter = () => {
   }
 }
 
-// Toggle interactive map placement
+// Toggle interactive map placement for Manual Center
 const toggleMapPlacement = () => {
   isSettingManualCenter.value = !isSettingManualCenter.value
   if (isSettingManualCenter.value) {
+    isAddingStartPoint.value = false
     activeMode.value = 'manual'
     visibleCenters.value.manual = true
+    if (window.innerWidth < 640) {
+      setMobileView('map')
+    }
   }
 }
 
-// Auto-initialize manual center if switched to manual and none is set
+// Toggle interactive map placement for Start-Point
+const toggleAddStartPoint = () => {
+  isAddingStartPoint.value = !isAddingStartPoint.value
+  if (isAddingStartPoint.value) {
+    isSettingManualCenter.value = false
+    if (window.innerWidth < 640) {
+      setMobileView('map')
+    }
+  }
+}
+
+// Re-weight existing target points immediately when activeMode changes
 watch(activeMode, (newMode) => {
   if (newMode === 'manual' && !manualCenter.value) {
     resetManualCenterToGroupCenter()
+  }
+  if (targetPoints.value.length > 0 && !isSearching.value) {
+    targetPoints.value = reweightTargetPoints(targetPoints.value, newMode)
   }
 })
 
@@ -278,18 +416,17 @@ const addStartPoint = (pointData: Omit<StartPoint, 'id' | 'color'>) => {
 // Remove a Start-Point
 const removeStartPoint = (id: string) => {
   startPoints.value = startPoints.value.filter((p) => p.id !== id)
-  if (startPoints.value.length < 2) {
+  if (startPoints.value.length < 2 && activeMode.value !== 'manual') {
     targetPoints.value = []
+    selectedTargetId.value = null
   }
 }
 
-// Handle Map Click to add Start-Point or set Manual Center
-const handleMapClick = async (coords: { lat: number; lon: number }) => {
-  if (isSettingManualCenter.value) {
-    await setManualCenter(coords)
-    return
-  }
+// Add Start-Point from explicit map pick or right-click
+const handleAddStartPointAt = async (coords: { lat: number; lon: number }) => {
+  const seq = ++mapAddSeq
   const addressName = await geocodingProvider.reverse(coords.lat, coords.lon)
+  if (seq !== mapAddSeq) return
   addStartPoint({
     name: addressName,
     lat: coords.lat,
@@ -299,14 +436,32 @@ const handleMapClick = async (coords: { lat: number; lon: number }) => {
 
 // Center map on specific Start-Point
 const centerOnPoint = (point: StartPoint) => {
-  mapViewRef.value?.panTo(point.lat, point.lon, 14)
+  if (window.innerWidth < 640) {
+    setMobileView('map')
+  }
+  nextTick(() => {
+    mapViewRef.value?.panTo(point.lat, point.lon, 14)
+  })
 }
 
 // Select a Target Point
 const selectTarget = (target: TargetPoint) => {
   selectedTargetId.value = target.id
-  activeTab.value = 'results'
-  mapViewRef.value?.panTo(target.lat, target.lon, 15)
+  if (window.innerWidth < 640) {
+    setMobileView('map')
+  }
+  nextTick(() => {
+    mapViewRef.value?.panTo(target.lat, target.lon, 15)
+  })
+}
+
+const setMobileView = (view: 'panel' | 'map') => {
+  mobileView.value = view
+  if (view === 'map') {
+    nextTick(() => {
+      mapViewRef.value?.invalidateSize()
+    })
+  }
 }
 
 // Search Target Points
@@ -317,8 +472,14 @@ const executeSearch = async () => {
   if (!activeCenter.value) return
   if (startPoints.value.length < 2 && activeMode.value !== 'manual') return
 
+  if (searchController) searchController.abort()
+  searchController = new AbortController()
+  const seq = ++searchSeq
+
+  hasSearched.value = true
   isSearching.value = true
   selectedTargetId.value = null
+  hoveredTargetId.value = null
 
   try {
     const query = customQuery.value.trim() || selectedCategory.value
@@ -326,27 +487,74 @@ const executeSearch = async () => {
     const radiusMeters = radiusKm.value * 1000
 
     // 1. Fetch raw POIs around center
-    const rawPOIs = await targetPointProvider.searchPOIs(center, radiusMeters, query)
+    const rawPOIs = await targetPointProvider.searchPOIs(
+      center,
+      radiusMeters,
+      query,
+      searchController.signal
+    )
+    if (seq !== searchSeq) return
 
     // 2. Multi-Mode Evaluation & Fairness scoring
     const evaluated = await evaluateTargetPoints(
       startPoints.value,
       rawPOIs,
       routingProvider,
-      activeMode.value
+      activeMode.value,
+      center
     )
+    if (seq !== searchSeq) return
 
     targetPoints.value = evaluated
-    activeTab.value = 'results'
-  } catch (err) {
-    console.error('Target search failed:', err)
+    updateRoutingSource(routingProvider.lastSource)
+    lastSearchSignature.value = currentSearchSignature.value
+  } catch (err: any) {
+    if (err?.name !== 'AbortError') {
+      console.error('Target search failed:', err)
+    }
   } finally {
-    isSearching.value = false
+    if (seq === searchSeq) {
+      isSearching.value = false
+    }
   }
 }
 
-// Load Sample Group (Berlin) for immediate hands-on verification
-const loadSampleGroup = () => {
+// Load Sample Group presets
+const loadSampleGroup = (preset: 'berlin' | 'team' = 'berlin') => {
+  if (preset === 'team') {
+    startPoints.value = [
+      {
+        id: 'team-1',
+        name: 'Alexanderplatz, Berlin Mitte',
+        lat: 52.5219,
+        lon: 13.4132,
+        color: START_POINT_COLORS[0],
+      },
+      {
+        id: 'team-2',
+        name: 'Charlottenburg Palace, Berlin',
+        lat: 52.5206,
+        lon: 13.2956,
+        color: START_POINT_COLORS[1],
+      },
+      {
+        id: 'team-3',
+        name: 'Tempelhofer Feld, Neukölln',
+        lat: 52.4735,
+        lon: 13.4022,
+        color: START_POINT_COLORS[2],
+      },
+      {
+        id: 'team-4',
+        name: 'Prenzlauer Allee, Pankow',
+        lat: 52.5486,
+        lon: 13.4285,
+        color: START_POINT_COLORS[3],
+      },
+    ]
+    return
+  }
+
   startPoints.value = [
     {
       id: 'sample-1',
@@ -372,219 +580,204 @@ const loadSampleGroup = () => {
   ]
 }
 
-onMounted(() => {
-  // Automatically load the sample group on first run so user sees immediate interactivity
-  loadSampleGroup()
+onMounted(async () => {
+  loadTrialFromStorage()
+  loadSampleGroup('berlin')
+  await nextTick()
+  if (activeCenter.value && !hasSearched.value) {
+    executeSearch()
+  }
 })
 </script>
 
 <template>
-  <div class="h-screen w-screen flex flex-col bg-slate-950 text-slate-100 overflow-hidden font-sans">
-    <!-- Top Header -->
-    <header class="h-14 bg-slate-900 border-b border-slate-800 px-4 flex items-center justify-between flex-shrink-0 z-30 shadow-md">
-      <div class="flex items-center gap-3">
-        <!-- Brand TriShield Logo -->
-        <div class="flex items-center gap-2">
-          <TriShieldIcon :air="true" :road="true" :time="true" :size="32" />
-          <div>
-            <h1 class="text-base font-black tracking-tight bg-gradient-to-r from-sky-400 via-emerald-400 to-amber-400 bg-clip-text text-transparent">
-              EquiMeet
-            </h1>
-            <p class="text-[10px] text-slate-400 -mt-1 hidden sm:block">Multi-Mode Equidistant Meetup Finder</p>
-          </div>
-        </div>
+  <div class="h-screen w-screen flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden font-sans">
+    <!-- Clean 3-Zone Top Bar -->
+    <header class="h-14 bg-zinc-950 border-b border-white/[0.08] px-4 flex items-center justify-between gap-4 shrink-0 z-30">
+      <!-- Zone 1: Brand -->
+      <div class="flex items-center gap-2.5 shrink-0">
+        <TriShieldIcon :air="true" :road="true" :time="true" :size="26" />
+        <span class="text-base font-display font-semibold tracking-tight text-white">
+          EquiMeet
+        </span>
       </div>
 
-      <!-- Interactive Clickable Mode Legend & Calculation Spinners -->
-      <div class="hidden sm:flex items-center gap-2 text-xs">
-        <!-- Air Distance Toggle -->
+      <!-- Zone 2: Minimal Navigation -->
+      <nav class="hidden sm:flex items-center gap-6 text-xs font-medium">
         <button
           type="button"
-          @click="toggleCenter('air')"
-          class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-all text-xs font-medium cursor-pointer shadow-sm select-none"
-          :class="[
-            visibleCenters.air
-              ? (activeMode === 'air' ? 'bg-sky-950/90 border-sky-400 text-sky-100 ring-1 ring-sky-400/50' : 'bg-sky-950/60 border-sky-500/60 text-sky-200')
-              : 'bg-slate-900 border-slate-800 text-slate-500 hover:text-slate-400 opacity-60'
-          ]"
-          title="Click to toggle Air Distance center & radius circle on map"
+          @click="showDebugPanel = false; showTrialModal = false"
+          class="text-white transition-colors"
         >
-          <Loader2 v-if="isCalculatingCenters.air || (startPoints.length >= 2 && !airCenter)" class="w-3.5 h-3.5 text-sky-400 animate-spin" />
-          <span v-else class="w-2.5 h-2.5 rounded-full" :class="visibleCenters.air ? 'bg-sky-400 ring-2 ring-sky-400/30' : 'bg-slate-600'"></span>
-          <span :class="{ 'line-through opacity-70': !visibleCenters.air }">Air Distance</span>
-          <span v-if="isCalculatingCenters.air || (startPoints.length >= 2 && !airCenter)" class="text-[10px] text-sky-400 font-normal animate-pulse">(calculating...)</span>
-          <span v-else-if="activeMode === 'air'" class="text-[10px] font-bold px-1.5 py-0.2 rounded bg-sky-500/30 text-sky-300">Active</span>
+          Workspace
         </button>
-
-        <!-- Road Distance Toggle -->
-        <button
-          type="button"
-          @click="toggleCenter('road')"
-          class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-all text-xs font-medium cursor-pointer shadow-sm select-none"
-          :class="[
-            visibleCenters.road
-              ? (activeMode === 'road' ? 'bg-emerald-950/90 border-emerald-400 text-emerald-100 ring-1 ring-emerald-400/50' : 'bg-emerald-950/60 border-emerald-500/60 text-emerald-200')
-              : 'bg-slate-900 border-slate-800 text-slate-500 hover:text-slate-400 opacity-60'
-          ]"
-          title="Click to toggle Road Distance center & radius circle on map"
-        >
-          <Loader2 v-if="isCalculatingCenters.road || (startPoints.length >= 2 && !roadCenter)" class="w-3.5 h-3.5 text-emerald-400 animate-spin" />
-          <span v-else class="w-2.5 h-2.5 rounded-full" :class="visibleCenters.road ? 'bg-emerald-400 ring-2 ring-emerald-400/30' : 'bg-slate-600'"></span>
-          <span :class="{ 'line-through opacity-70': !visibleCenters.road }">Road Distance</span>
-          <span v-if="isCalculatingCenters.road || (startPoints.length >= 2 && !roadCenter)" class="text-[10px] text-emerald-400 font-normal animate-pulse">(calculating...)</span>
-          <span v-else-if="activeMode === 'road'" class="text-[10px] font-bold px-1.5 py-0.2 rounded bg-emerald-500/30 text-emerald-300">Active</span>
-        </button>
-
-        <!-- Driving Time Toggle -->
-        <button
-          type="button"
-          @click="toggleCenter('time')"
-          class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-all text-xs font-medium cursor-pointer shadow-sm select-none"
-          :class="[
-            visibleCenters.time
-              ? (activeMode === 'time' ? 'bg-amber-950/90 border-amber-400 text-amber-100 ring-1 ring-amber-400/50' : 'bg-amber-950/60 border-amber-500/60 text-amber-200')
-              : 'bg-slate-900 border-slate-800 text-slate-500 hover:text-slate-400 opacity-60'
-          ]"
-          title="Click to toggle Driving Time center & radius circle on map"
-        >
-          <Loader2 v-if="isCalculatingCenters.time || (startPoints.length >= 2 && !timeCenter)" class="w-3.5 h-3.5 text-amber-400 animate-spin" />
-          <span v-else class="w-2.5 h-2.5 rounded-full" :class="visibleCenters.time ? 'bg-amber-400 ring-2 ring-amber-400/30' : 'bg-slate-600'"></span>
-          <span :class="{ 'line-through opacity-70': !visibleCenters.time }">Driving Time</span>
-          <span v-if="isCalculatingCenters.time || (startPoints.length >= 2 && !timeCenter)" class="text-[10px] text-amber-400 font-normal animate-pulse">(calculating...)</span>
-          <span v-else-if="activeMode === 'time'" class="text-[10px] font-bold px-1.5 py-0.2 rounded bg-amber-500/30 text-amber-300">Active</span>
-        </button>
-
-        <!-- Manual Center Toggle -->
-        <button
-          type="button"
-          @click="toggleCenter('manual')"
-          class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-all text-xs font-medium cursor-pointer shadow-sm select-none"
-          :class="[
-            visibleCenters.manual
-              ? (activeMode === 'manual' ? 'bg-violet-950/90 border-violet-400 text-violet-100 ring-1 ring-violet-400/50' : 'bg-violet-950/60 border-violet-500/60 text-violet-200')
-              : 'bg-slate-900 border-slate-800 text-slate-500 hover:text-slate-400 opacity-60'
-          ]"
-          title="Click to toggle Manual Center & radius circle on map"
-        >
-          <span class="w-2.5 h-2.5 rounded-sm rotate-45" :class="visibleCenters.manual ? 'bg-violet-400 ring-2 ring-violet-400/30' : 'bg-slate-600'"></span>
-          <span :class="{ 'line-through opacity-70': !visibleCenters.manual }">Manual Center</span>
-          <span v-if="activeMode === 'manual'" class="text-[10px] font-bold px-1.5 py-0.2 rounded bg-violet-500/30 text-violet-300">Active</span>
-        </button>
-      </div>
-
-      <!-- Header Actions: Debug Button & Attendees Pill -->
-      <div class="flex items-center gap-2.5">
         <button
           type="button"
           @click="openDebugPanel"
-          class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 hover:border-slate-600 text-slate-200 transition-all text-xs font-medium cursor-pointer shadow-sm select-none"
-          title="Open Calculation Metrics & Diagnostics Panel"
+          class="text-zinc-400 hover:text-white transition-colors"
         >
-          <Activity class="w-3.5 h-3.5 text-cyan-400" />
-          <span>Metrics & Debug</span>
+          Algorithm
+        </button>
+        <button
+          type="button"
+          @click="openTrialModal('pricing')"
+          class="text-zinc-400 hover:text-white transition-colors"
+        >
+          Pricing
+        </button>
+      </nav>
+
+      <!-- Zone 3: Mobile View Switcher + 1 Primary Trial CTA -->
+      <div class="flex items-center gap-2 shrink-0">
+        <div class="flex sm:hidden rounded-lg border border-white/[0.08] bg-zinc-900 p-0.5 text-xs">
+          <button
+            type="button"
+            @click="setMobileView('panel')"
+            class="flex items-center gap-1 px-2.5 py-1 rounded-md font-medium transition-colors"
+            :class="mobileView === 'panel' ? 'bg-zinc-800 text-white' : 'text-zinc-400'"
+          >
+            <PanelLeft class="w-3.5 h-3.5" />
+            <span>Panel</span>
+          </button>
+          <button
+            type="button"
+            @click="setMobileView('map')"
+            class="flex items-center gap-1 px-2.5 py-1 rounded-md font-medium transition-colors"
+            :class="mobileView === 'map' ? 'bg-zinc-800 text-white' : 'text-zinc-400'"
+          >
+            <MapIcon class="w-3.5 h-3.5" />
+            <span>Map</span>
+          </button>
+        </div>
+
+        <button
+          v-if="trialState.active"
+          type="button"
+          @click="openTrialModal('general')"
+          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-white/15 text-xs font-medium text-zinc-100 transition-colors whitespace-nowrap"
+        >
+          <Check class="w-3.5 h-3.5 text-emerald-400" />
+          <span>Pro Trial · 14d</span>
         </button>
 
-        <div class="hidden sm:flex px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 border border-slate-700 text-slate-300 items-center gap-1.5">
-          <span class="w-2 h-2 rounded-full" :class="startPoints.length >= 2 ? 'bg-emerald-400' : 'bg-amber-400'"></span>
-          <span>{{ startPoints.length }} Attendees</span>
-        </div>
+        <button
+          v-else
+          type="button"
+          @click="openTrialModal('general')"
+          class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-white text-zinc-950 hover:bg-zinc-200 text-xs font-semibold transition-colors whitespace-nowrap"
+        >
+          <span>Start free trial</span>
+          <ArrowRight class="w-3.5 h-3.5" />
+        </button>
       </div>
     </header>
 
-    <!-- Main Workspace Area -->
+    <!-- Subtle OSRM Fallback Status Banner -->
+    <div
+      v-if="routingSource === 'fallback' && !fallbackNoticeDismissed"
+      class="bg-amber-950/50 border-b border-amber-500/25 px-4 py-1.5 flex items-center justify-between gap-3 text-xs text-amber-200 z-20 shrink-0"
+    >
+      <div class="flex items-center gap-2 min-w-0">
+        <AlertTriangle class="w-3.5 h-3.5 text-amber-400 shrink-0" />
+        <span class="truncate">
+          Live road routing is temporarily unavailable — using geometric road and drive-time estimates.
+        </span>
+      </div>
+      <div class="flex items-center gap-2 shrink-0">
+        <button
+          type="button"
+          @click="openDebugPanel"
+          class="text-amber-300 hover:text-white underline underline-offset-2 font-medium"
+        >
+          Details
+        </button>
+        <button
+          type="button"
+          @click="fallbackNoticeDismissed = true"
+          class="p-0.5 rounded hover:bg-amber-900/50 text-amber-300 hover:text-white"
+          title="Dismiss notice"
+        >
+          <X class="w-3.5 h-3.5" />
+        </button>
+      </div>
+    </div>
+
+    <!-- Main Unified Workspace -->
     <div class="flex-1 flex overflow-hidden relative">
-      <!-- Left Sidebar Panel -->
-      <aside class="w-full sm:w-[420px] md:w-[450px] bg-slate-900/95 backdrop-blur-md border-r border-slate-800 flex flex-col z-20 shadow-2xl flex-shrink-0">
-        <!-- Sidebar Navigation Tabs -->
-        <div class="flex border-b border-slate-800 bg-slate-900/80 px-2 pt-2">
-          <button
-            @click="activeTab = 'setup'"
-            class="flex-1 py-2.5 px-3 text-xs font-semibold rounded-t-xl transition-all flex items-center justify-center gap-2"
-            :class="[
-              activeTab === 'setup'
-                ? 'bg-slate-800 text-sky-400 border-t-2 border-sky-400'
-                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
-            ]"
-          >
-            <Sliders class="w-3.5 h-3.5" />
-            <span>Setup & Controls</span>
-          </button>
-
-          <button
-            @click="activeTab = 'results'"
-            class="flex-1 py-2.5 px-3 text-xs font-semibold rounded-t-xl transition-all flex items-center justify-center gap-2 relative"
-            :class="[
-              activeTab === 'results'
-                ? 'bg-slate-800 text-sky-400 border-t-2 border-sky-400'
-                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
-            ]"
-          >
-            <ListFilter class="w-3.5 h-3.5" />
-            <span>Target Places</span>
-            <span
-              v-if="targetPoints.length > 0"
-              class="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-sky-500/20 text-sky-400 border border-sky-500/30"
-            >
-              {{ targetPoints.length }}
-            </span>
-          </button>
-        </div>
-
-        <!-- Tab 1: Setup & Controls -->
-        <div v-show="activeTab === 'setup'" class="flex-1 overflow-y-auto p-4 space-y-6">
-          <!-- Start Points Panel -->
+      <!-- Unified Left Workspace (Setup + Live Results) -->
+      <aside
+        class="w-full sm:w-[430px] bg-zinc-950 border-r border-white/[0.08] flex-col z-20 shrink-0 min-h-0"
+        :class="mobileView === 'panel' ? 'flex' : 'hidden sm:flex'"
+      >
+        <!-- Top Controls Region (always visible without clipping query controls or dropdowns) -->
+        <div class="px-4 py-3 border-b border-white/[0.08] space-y-3 shrink-0">
           <StartPointsPanel
             :start-points="startPoints"
             :geocoding-provider="geocodingProvider"
+            :is-adding-on-map="isAddingStartPoint"
+            :trial-active="trialState.active"
+            :saved-toast="savedToast"
             @add-point="addStartPoint"
             @remove-point="removeStartPoint"
             @center-point="centerOnPoint"
             @load-sample="loadSampleGroup"
             @clear-all="clearAllStartPoints"
+            @toggle-add-on-map="toggleAddStartPoint"
+            @save-group="handleSaveGroup"
           />
 
-          <div class="h-px bg-slate-800"></div>
+          <div class="h-px bg-white/[0.06]"></div>
 
-          <!-- Search Controls (Mode, Radius 1-20km, Categories) -->
           <SearchControls
             :mode="activeMode"
+            :visible-centers="visibleCenters"
             :radius-km="radiusKm"
             :selected-category="selectedCategory"
             :custom-query="customQuery"
             :can-search="(startPoints.length >= 2) || (activeMode === 'manual' && !!manualCenter)"
             :is-searching="isSearching"
             :has-target-points="targetPoints.length > 0"
-            :target-count="targetPoints.length"
+            :results-stale="resultsStale"
             :manual-center="manualCenter"
             :is-setting-manual-center="isSettingManualCenter"
             :geocoding-provider="geocodingProvider"
-            @update:mode="activeMode = $event; visibleCenters[$event] = true;"
+            @update:mode="selectMode"
+            @toggle-ring="toggleRingVisibility"
             @update:radius-km="radiusKm = $event"
             @update:selected-category="selectedCategory = $event"
             @update:custom-query="customQuery = $event"
             @search="executeSearch"
-            @clear-targets="clearAllTargetPoints"
             @set-manual-center="setManualCenter"
             @reset-manual-center="resetManualCenterToGroupCenter"
             @toggle-map-placement="toggleMapPlacement"
+            @open-transit-trial="openTrialModal('transit')"
           />
         </div>
 
-        <!-- Tab 2: Target Points List View -->
-        <div v-show="activeTab === 'results'" class="flex-1 overflow-hidden p-4">
-          <TargetPointsList
-            :target-points="targetPoints"
-            :start-points="startPoints"
-            :selected-target-id="selectedTargetId"
-            :active-mode="activeMode"
-            @select-target="selectTarget"
-            @clear-targets="clearAllTargetPoints"
-          />
-        </div>
+        <!-- Immediate Ranked Venue Results -->
+        <TargetPointsList
+          :target-points="targetPoints"
+          :start-points="startPoints"
+          :selected-target-id="selectedTargetId"
+          :hovered-target-id="hoveredTargetId"
+          :active-mode="activeMode"
+          :results-stale="resultsStale"
+          :is-searching="isSearching"
+          :has-searched="hasSearched"
+          :trial-active="trialState.active"
+          @select-target="selectTarget"
+          @hover-target="hoveredTargetId = $event"
+          @clear-targets="clearAllTargetPoints"
+          @refresh-search="executeSearch"
+          @share-shortlist="handleShareShortlist"
+        />
       </aside>
 
       <!-- Right Map View Canvas -->
-      <main class="flex-1 h-full relative z-10">
+      <main
+        class="flex-1 h-full relative z-10"
+        :class="mobileView === 'map' ? 'flex' : 'hidden sm:flex'"
+      >
         <MapView
           ref="mapViewRef"
           :start-points="startPoints"
@@ -595,22 +788,38 @@ onMounted(() => {
           :active-mode="activeMode"
           :target-points="targetPoints"
           :selected-target-id="selectedTargetId"
+          :hovered-target-id="hoveredTargetId"
           :is-setting-manual-center="isSettingManualCenter"
-          @map-click="handleMapClick"
+          :is-adding-start-point="isAddingStartPoint"
+          @add-start-point-at="handleAddStartPointAt"
           @select-target="selectTarget"
-          @select-mode="activeMode = $event; visibleCenters[$event] = true;"
+          @deselect-target="selectedTargetId = null"
+          @select-mode="selectMode"
           @set-manual-center="setManualCenter"
           @cancel-set-manual-center="isSettingManualCenter = false"
+          @toggle-add-start-point="toggleAddStartPoint"
         />
       </main>
     </div>
 
-    <!-- Debug & Metrics Slide-Over Panel Modal -->
+    <!-- Algorithm & Travel Matrix Modal -->
     <DebugPanel
       :show="showDebugPanel"
       :debug-data="debugData"
       :active-mode="activeMode"
+      :is-loading="isDebugLoading"
       @close="showDebugPanel = false"
+    />
+
+    <!-- Free Trial & Pricing Conversion Modal -->
+    <TrialModal
+      :show="showTrialModal"
+      :context="trialContext"
+      :trial-active="trialState.active"
+      :trial-email="trialState.email"
+      @close="showTrialModal = false"
+      @activate-trial="activateTrial"
+      @reset-trial="resetTrial"
     />
   </div>
 </template>

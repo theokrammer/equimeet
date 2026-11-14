@@ -143,16 +143,21 @@ export function generateCandidateGrid(
     }
   }
 
-  // shortcut: capped at 32 candidates to prevent OSRM 429 rate limits on public demo server, upgrade if using self-hosted OSRM
+  // Cap at 32 candidates to prevent OSRM 429 rate limits on public demo server,
+  // while preserving geometric anchors (air center, centroid, pairwise midpoints) and spatial diversity.
   if (candidates.length > 32) {
-    const scored = candidates.map((c) => {
-      const dists = startPoints.map((p) => haversineDistance(c.lat, c.lon, p.lat, p.lon))
-      const mean = dists.reduce((a, b) => a + b, 0) / dists.length
-      const variance = dists.reduce((a, b) => a + Math.pow(b - mean, 2), 0) / dists.length
-      return { c, score: mean + 1.25 * Math.sqrt(variance) }
-    })
-    scored.sort((a, b) => a.score - b.score)
-    return scored.slice(0, 32).map((item) => item.c)
+    const anchors = candidates.slice(0, Math.min(candidates.length, 10))
+    const rest = candidates.slice(anchors.length)
+    const remainingSlots = 32 - anchors.length
+    const sampled: { lat: number; lon: number }[] = [...anchors]
+    if (remainingSlots > 0 && rest.length > 0) {
+      const step = rest.length / remainingSlots
+      for (let i = 0; i < remainingSlots; i++) {
+        const idx = Math.min(Math.floor(i * step), rest.length - 1)
+        sampled.push(rest[idx])
+      }
+    }
+    return sampled
   }
 
   return candidates
@@ -331,53 +336,15 @@ export function calculateMetricStats(values: number[]): Omit<ModeMetric, 'qualif
 }
 
 /**
- * Evaluates target-points across all 3 modes:
- * Computes individual travel costs from each start point,
- * evaluates group fairness metrics (mean + variance cap),
- * and determines mode qualification for the tripartite shield indicator.
+ * Re-computes mode qualification flags, composite scores, and descending ranking
+ * for already-evaluated target points when the active optimization mode changes.
  */
-export async function evaluateTargetPoints(
-  startPoints: StartPoint[],
+export function reweightTargetPoints(
   targetPoints: TargetPoint[],
-  routingProvider: RoutingProvider,
   primaryMode: OptimizationMode
-): Promise<TargetPoint[]> {
+): TargetPoint[] {
   if (targetPoints.length === 0) return []
-  if (startPoints.length === 0) return targetPoints
 
-  const origins = startPoints.map((p) => ({ lat: p.lat, lon: p.lon }))
-  const destinations = targetPoints.map((t) => ({ lat: t.lat, lon: t.lon }))
-
-  // 1. Calculate Air distances for all targets (instant Haversine)
-  for (const target of targetPoints) {
-    const airDists = startPoints.map((p) =>
-      haversineDistance(p.lat, p.lon, target.lat, target.lon)
-    )
-    const stats = calculateMetricStats(airDists)
-    target.metrics.air = { ...stats, qualifies: false }
-  }
-
-  // 2. Calculate Road & Driving Times via Routing Provider
-  const matrix = await routingProvider.getDistanceMatrix(origins, destinations)
-
-  for (let t = 0; t < targetPoints.length; t++) {
-    const roadDists: number[] = []
-    const driveTimes: number[] = []
-
-    for (let o = 0; o < origins.length; o++) {
-      roadDists.push(matrix.roadDistances[o]?.[t] ?? 0)
-      driveTimes.push(matrix.drivingTimes[o]?.[t] ?? 0)
-    }
-
-    const roadStats = calculateMetricStats(roadDists)
-    const timeStats = calculateMetricStats(driveTimes)
-
-    targetPoints[t].metrics.road = { ...roadStats, qualifies: false }
-    targetPoints[t].metrics.time = { ...timeStats, qualifies: false }
-  }
-
-  // 3. Multi-Mode Qualification Evaluation
-  // Find minimum score achieved for each mode
   const VARIANCE_PENALTY_WEIGHT = 1.25
 
   const airScores = targetPoints.map(
@@ -395,7 +362,7 @@ export async function evaluateTargetPoints(
   const minTimeScore = Math.min(...timeScores)
 
   // Acceptance threshold: within 25% of the best score for that mode,
-  // and variance does not exceed 1.8x the mean (strict variance fairness cap)
+  // and stdDev does not exceed 1.5x the mean (variance fairness cap)
   const QUALIFICATION_BAND = 1.25
 
   targetPoints.forEach((target, idx) => {
@@ -403,30 +370,26 @@ export async function evaluateTargetPoints(
     const roadScore = roadScores[idx]
     const timeScore = timeScores[idx]
 
-    // Mode 1: Air Distance qualification
     const airFair = target.metrics.air.stdDev <= target.metrics.air.mean * 1.5
     target.metrics.air.qualifies = airScore <= minAirScore * QUALIFICATION_BAND && airFair
 
-    // Mode 2: Road Distance qualification
     const roadFair = target.metrics.road.stdDev <= target.metrics.road.mean * 1.5
     target.metrics.road.qualifies = roadScore <= minRoadScore * QUALIFICATION_BAND && roadFair
 
-    // Mode 3: Driving Time qualification
     const timeFair = target.metrics.time.stdDev <= target.metrics.time.mean * 1.5
     target.metrics.time.qualifies = timeScore <= minTimeScore * QUALIFICATION_BAND && timeFair
 
-    // Ensure the top absolute best place for each mode always qualifies for that mode
     if (airScore === minAirScore) target.metrics.air.qualifies = true
     if (roadScore === minRoadScore) target.metrics.road.qualifies = true
     if (timeScore === minTimeScore) target.metrics.time.qualifies = true
 
-    // Overall composite score (normalized 0-100, where 100 is best)
-    // Primary user-selected mode gets 60% weight, other modes 20% each
     const normAir = minAirScore / Math.max(airScore, 1)
     const normRoad = minRoadScore / Math.max(roadScore, 1)
     const normTime = minTimeScore / Math.max(timeScore, 1)
 
-    let weightAir = 0.2, weightRoad = 0.2, weightTime = 0.2
+    let weightAir = 0.2,
+      weightRoad = 0.2,
+      weightTime = 0.2
     if (primaryMode === 'air') weightAir = 0.6
     else if (primaryMode === 'road') weightRoad = 0.6
     else if (primaryMode === 'time') weightTime = 0.6
@@ -441,8 +404,65 @@ export async function evaluateTargetPoints(
     )
   })
 
-  // Sort descending by composite score
-  return targetPoints.sort((a, b) => b.compositeScore - a.compositeScore)
+  return [...targetPoints].sort((a, b) => b.compositeScore - a.compositeScore)
+}
+
+/**
+ * Evaluates target-points across all 3 modes:
+ * Computes individual travel costs from each start point,
+ * evaluates group fairness metrics (mean + variance cap),
+ * and determines mode qualification for the tripartite shield indicator.
+ */
+export async function evaluateTargetPoints(
+  startPoints: StartPoint[],
+  targetPoints: TargetPoint[],
+  routingProvider: RoutingProvider,
+  primaryMode: OptimizationMode,
+  fallbackCenter?: { lat: number; lon: number } | null
+): Promise<TargetPoint[]> {
+  if (targetPoints.length === 0) return []
+
+  const effectiveOrigins =
+    startPoints.length > 0
+      ? startPoints.map((p) => ({ lat: p.lat, lon: p.lon }))
+      : fallbackCenter
+        ? [{ lat: fallbackCenter.lat, lon: fallbackCenter.lon }]
+        : []
+
+  if (effectiveOrigins.length === 0) return targetPoints
+
+  const destinations = targetPoints.map((t) => ({ lat: t.lat, lon: t.lon }))
+
+  // 1. Calculate Air distances for all targets (instant Haversine)
+  for (const target of targetPoints) {
+    const airDists = effectiveOrigins.map((p) =>
+      haversineDistance(p.lat, p.lon, target.lat, target.lon)
+    )
+    const stats = calculateMetricStats(airDists)
+    target.metrics.air = { ...stats, qualifies: false }
+  }
+
+  // 2. Calculate Road & Driving Times via Routing Provider
+  const matrix = await routingProvider.getDistanceMatrix(effectiveOrigins, destinations)
+
+  for (let t = 0; t < targetPoints.length; t++) {
+    const roadDists: number[] = []
+    const driveTimes: number[] = []
+
+    for (let o = 0; o < effectiveOrigins.length; o++) {
+      roadDists.push(matrix.roadDistances[o]?.[t] ?? 0)
+      driveTimes.push(matrix.drivingTimes[o]?.[t] ?? 0)
+    }
+
+    const roadStats = calculateMetricStats(roadDists)
+    const timeStats = calculateMetricStats(driveTimes)
+
+    targetPoints[t].metrics.road = { ...roadStats, qualifies: false }
+    targetPoints[t].metrics.time = { ...timeStats, qualifies: false }
+  }
+
+  // 3. Multi-Mode Qualification Evaluation & Sorting
+  return reweightTargetPoints(targetPoints, primaryMode)
 }
 
 /**

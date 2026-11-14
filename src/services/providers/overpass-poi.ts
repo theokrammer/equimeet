@@ -9,76 +9,112 @@ export class OverpassPoiProvider implements TargetPointProvider {
     'https://overpass.private.coffee/api/interpreter',
   ]
 
+  private escapeOverpassRegex(input: string): string {
+    return input.replace(/[.*+?^${}()|[\]\\"]/g, '\\$&')
+  }
+
+  private async fetchWithTimeout(
+    url: string,
+    timeoutMs: number,
+    externalSignal?: AbortSignal
+  ): Promise<Response> {
+    const controller = new AbortController()
+    let timedOut = false
+    const onExternalAbort = () => controller.abort()
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true })
+    const timeoutId = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
+
+    try {
+      return await fetch(url, {
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      })
+    } catch (err: any) {
+      if (timedOut && !externalSignal?.aborted) {
+        throw new Error(`Request timed out after ${timeoutMs}ms`)
+      }
+      throw err
+    } finally {
+      clearTimeout(timeoutId)
+      externalSignal?.removeEventListener('abort', onExternalAbort)
+    }
+  }
+
+  private isDuplicate(existing: TargetPoint[], candidate: TargetPoint): boolean {
+    const candName = candidate.name.trim().toLowerCase()
+    return existing.some((pt) => {
+      const dist = haversineDistance(pt.lat, pt.lon, candidate.lat, candidate.lon)
+      if (dist < 15) return true
+      if (dist < 120 && pt.name.trim().toLowerCase() === candName) return true
+      return false
+    })
+  }
+
   /**
    * Search for POIs around center coordinates within radiusMeters.
    * Multi-strategy: First queries Photon spatial OSM index (sub-100ms, real addresses & names),
    * then Overpass API, and Nominatim for rich real-world places.
-   * NEVER returns simulated/mock sample data.
+   * NEVER returns simulated/mock sample data or out-of-radius fallback results.
    */
   async searchPOIs(
     center: { lat: number; lon: number },
     radiusMeters: number,
-    queryOrCategory: string
+    queryOrCategory: string,
+    signal?: AbortSignal
   ): Promise<TargetPoint[]> {
     const results: TargetPoint[] = []
-    const seen = new Set<string>()
-
-    // Determine query keywords
     const categoryInfo = this.getCategoryInfo(queryOrCategory)
+    const maxRadius = radiusMeters * 1.08
 
-    // Strategy 1: Photon Spatial Search (Backed by OpenStreetMap, fast and CORS-friendly)
-    try {
-      const photonPoints = await this.searchViaPhoton(center, radiusMeters, categoryInfo)
-      for (const pt of photonPoints) {
-        const key = `${pt.lat.toFixed(4)},${pt.lon.toFixed(4)}`
-        if (!seen.has(key)) {
-          seen.add(key)
+    const addUnique = (points: TargetPoint[]) => {
+      for (const pt of points) {
+        const dist = haversineDistance(center.lat, center.lon, pt.lat, pt.lon)
+        if (dist > maxRadius) continue
+        if (!this.isDuplicate(results, pt)) {
           results.push(pt)
         }
       }
-    } catch (err) {
+    }
+
+    // Strategy 1: Photon Spatial Search (Backed by OpenStreetMap, fast and CORS-friendly)
+    try {
+      const photonPoints = await this.searchViaPhoton(center, radiusMeters, categoryInfo, signal)
+      addUnique(photonPoints)
+    } catch (err: any) {
+      if (err?.name === 'AbortError') throw err
       console.warn('Photon POI search error:', err)
     }
+
+    if (signal?.aborted) return results
 
     // Strategy 2: Overpass API (If Photon returned few results or to enrich with more places)
     if (results.length < 15) {
       try {
-        const overpassPoints = await this.searchViaOverpass(center, radiusMeters, categoryInfo)
-        for (const pt of overpassPoints) {
-          const key = `${pt.lat.toFixed(4)},${pt.lon.toFixed(4)}`
-          if (!seen.has(key)) {
-            seen.add(key)
-            results.push(pt)
-          }
-        }
-      } catch (err) {
+        const overpassPoints = await this.searchViaOverpass(center, radiusMeters, categoryInfo, signal)
+        addUnique(overpassPoints)
+      } catch (err: any) {
+        if (err?.name === 'AbortError') throw err
         console.warn('Overpass POI search error:', err)
       }
     }
 
+    if (signal?.aborted) return results
+
     // Strategy 3: Nominatim Bounding Box Search (If still needed)
     if (results.length < 5) {
       try {
-        const nomPoints = await this.searchViaNominatim(center, radiusMeters, categoryInfo)
-        for (const pt of nomPoints) {
-          const key = `${pt.lat.toFixed(4)},${pt.lon.toFixed(4)}`
-          if (!seen.has(key)) {
-            seen.add(key)
-            results.push(pt)
-          }
-        }
-      } catch (err) {
+        const nomPoints = await this.searchViaNominatim(center, radiusMeters, categoryInfo, signal)
+        addUnique(nomPoints)
+      } catch (err: any) {
+        if (err?.name === 'AbortError') throw err
         console.warn('Nominatim POI search error:', err)
       }
     }
 
-    // Filter to ensure points are within search radius
-    const filtered = results.filter((pt) => {
-      const dist = haversineDistance(center.lat, center.lon, pt.lat, pt.lon)
-      return dist <= radiusMeters * 1.15 // slight tolerance
-    })
-
-    return filtered.length > 0 ? filtered : results
+    return results
   }
 
   /**
@@ -87,12 +123,13 @@ export class OverpassPoiProvider implements TargetPointProvider {
   private async searchViaPhoton(
     center: { lat: number; lon: number },
     radiusMeters: number,
-    catInfo: { label: string; searchTerm: string; osmKey?: string; osmVal?: string }
+    catInfo: { label: string; searchTerm: string; osmKey?: string; osmVal?: string },
+    signal?: AbortSignal
   ): Promise<TargetPoint[]> {
     const list: TargetPoint[] = []
     const url = `https://photon.komoot.io/api/?q=${encodeURIComponent(catInfo.searchTerm)}&lat=${center.lat}&lon=${center.lon}&limit=35`
 
-    const res = await fetch(url, { headers: { Accept: 'application/json' } })
+    const res = await this.fetchWithTimeout(url, 5000, signal)
     if (!res.ok) return []
 
     const data = await res.json()
@@ -105,21 +142,21 @@ export class OverpassPoiProvider implements TargetPointProvider {
       const lon = coords[0]
       const lat = coords[1]
       const dist = haversineDistance(center.lat, center.lon, lat, lon)
-      if (dist > radiusMeters * 1.25) continue
+      if (dist > radiusMeters * 1.08) continue
 
       const props = f.properties || {}
 
-      // Build real address
       const streetParts = [props.street, props.housenumber].filter(Boolean).join(' ')
       const localityParts = [
         props.district || props.suburb,
         props.city || props.town || props.village,
-        props.postcode
-      ].filter(Boolean).join(', ')
+        props.postcode,
+      ]
+        .filter(Boolean)
+        .join(', ')
 
       const fullAddress = [streetParts, localityParts].filter(Boolean).join(' • ') || undefined
 
-      // Real name with fallback to location
       let name = props.name
       if (!name) {
         const streetRef = props.street || props.district || props.city || 'Nearby'
@@ -153,7 +190,8 @@ export class OverpassPoiProvider implements TargetPointProvider {
   private async searchViaOverpass(
     center: { lat: number; lon: number },
     radiusMeters: number,
-    catInfo: { label: string; searchTerm: string; osmKey?: string; osmVal?: string }
+    catInfo: { label: string; searchTerm: string; osmKey?: string; osmVal?: string },
+    externalSignal?: AbortSignal
   ): Promise<TargetPoint[]> {
     let filterClauses = ''
     if (catInfo.osmKey && catInfo.osmVal) {
@@ -162,7 +200,8 @@ export class OverpassPoiProvider implements TargetPointProvider {
         way["${catInfo.osmKey}"~"^(${catInfo.osmVal})$"](around:${radiusMeters},${center.lat.toFixed(5)},${center.lon.toFixed(5)});
       `
     } else {
-      const sanitized = catInfo.searchTerm.replace(/["\\]/g, '')
+      const sanitized = this.escapeOverpassRegex(catInfo.searchTerm.trim())
+      if (!sanitized) return []
       filterClauses = `
         node["amenity"~"${sanitized}",i](around:${radiusMeters},${center.lat.toFixed(5)},${center.lon.toFixed(5)});
         node["leisure"~"${sanitized}",i](around:${radiusMeters},${center.lat.toFixed(5)},${center.lon.toFixed(5)});
@@ -172,25 +211,23 @@ export class OverpassPoiProvider implements TargetPointProvider {
       `
     }
 
-    const ql = `[out:json][timeout:10];(${filterClauses});out center 35;`
+    const ql = `[out:json][timeout:8];(${filterClauses});out center 35;`
 
     for (const endpoint of this.overpassEndpoints) {
+      if (externalSignal?.aborted) break
+
       try {
         const url = `${endpoint}?data=${encodeURIComponent(ql)}`
-        const controller = new AbortController()
-        const timeoutId = setTimeout(() => controller.abort(), 8000)
-
-        const res = await fetch(url, { headers: { Accept: 'application/json' }, signal: controller.signal })
-        clearTimeout(timeoutId)
-
+        const res = await this.fetchWithTimeout(url, 5000, externalSignal)
         if (!res.ok) continue
 
         const data = await res.json()
         if (data && Array.isArray(data.elements) && data.elements.length > 0) {
           return this.transformOverpassElements(data.elements, catInfo.label)
         }
-      } catch (err) {
-        // Continue to next endpoint
+      } catch (err: any) {
+        if (err?.name === 'AbortError' && externalSignal?.aborted) throw err
+        // Continue to next Overpass mirror
       }
     }
 
@@ -203,15 +240,16 @@ export class OverpassPoiProvider implements TargetPointProvider {
   private async searchViaNominatim(
     center: { lat: number; lon: number },
     radiusMeters: number,
-    catInfo: { label: string; searchTerm: string }
+    catInfo: { label: string; searchTerm: string },
+    signal?: AbortSignal
   ): Promise<TargetPoint[]> {
-    const deltaLat = (radiusMeters / 111320)
-    const deltaLon = (radiusMeters / (111320 * Math.cos((center.lat * Math.PI) / 180)))
+    const deltaLat = radiusMeters / 111320
+    const deltaLon = radiusMeters / (111320 * Math.cos((center.lat * Math.PI) / 180))
     const viewbox = `${(center.lon - deltaLon).toFixed(4)},${(center.lat + deltaLat).toFixed(4)},${(center.lon + deltaLon).toFixed(4)},${(center.lat - deltaLat).toFixed(4)}`
 
     const url = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(catInfo.searchTerm)}&viewbox=${viewbox}&bounded=1&addressdetails=1&limit=25`
 
-    const res = await fetch(url, { headers: { Accept: 'application/json' } })
+    const res = await this.fetchWithTimeout(url, 5000, signal)
     if (!res.ok) return []
 
     const data = await res.json()
@@ -221,7 +259,9 @@ export class OverpassPoiProvider implements TargetPointProvider {
       const addr = item.address || {}
       const street = [addr.road, addr.house_number].filter(Boolean).join(' ')
       const city = addr.city || addr.town || addr.village || addr.suburb || ''
-      const fullAddress = [street, city].filter(Boolean).join(', ') || item.display_name.split(',').slice(1, 3).join(',')
+      const fullAddress =
+        [street, city].filter(Boolean).join(', ') ||
+        item.display_name.split(',').slice(1, 3).join(',')
 
       return {
         id: `nom-target-${item.place_id}`,
@@ -253,10 +293,17 @@ export class OverpassPoiProvider implements TargetPointProvider {
       const catLabel = this.capitalize(category.replace(/_/g, ' '))
 
       const street = [tags['addr:street'], tags['addr:housenumber']].filter(Boolean).join(' ')
-      const city = [tags['addr:postcode'], tags['addr:city'] || tags['addr:suburb']].filter(Boolean).join(' ')
+      const city = [tags['addr:postcode'], tags['addr:city'] || tags['addr:suburb']]
+        .filter(Boolean)
+        .join(' ')
       const address = [street, city].filter(Boolean).join(', ') || tags['addr:full'] || undefined
 
-      const name = tags.name || tags['name:en'] || tags.operator || tags.brand || `${catLabel} (${tags['addr:street'] || 'Nearby'})`
+      const name =
+        tags.name ||
+        tags['name:en'] ||
+        tags.operator ||
+        tags.brand ||
+        `${catLabel} (${tags['addr:street'] || 'Nearby'})`
 
       list.push({
         id: `osm-${el.type}-${el.id}`,
@@ -267,11 +314,13 @@ export class OverpassPoiProvider implements TargetPointProvider {
         address,
         phone: tags.phone || tags['contact:phone'],
         website: tags.website || tags['contact:website'],
-        openingHours: tags.opening_hours ? {
-          raw: tags.opening_hours,
-          isOpenNow: tags.opening_hours.toLowerCase().includes('24/7') ? true : undefined,
-          weekdayText: [tags.opening_hours],
-        } : undefined,
+        openingHours: tags.opening_hours
+          ? {
+              raw: tags.opening_hours,
+              isOpenNow: tags.opening_hours.toLowerCase().includes('24/7') ? true : undefined,
+              weekdayText: [tags.opening_hours],
+            }
+          : undefined,
         metrics: {
           air: { mean: 0, variance: 0, stdDev: 0, max: 0, min: 0, individual: [], qualifies: false },
           road: { mean: 0, variance: 0, stdDev: 0, max: 0, min: 0, individual: [], qualifies: false },
@@ -284,7 +333,12 @@ export class OverpassPoiProvider implements TargetPointProvider {
     return list
   }
 
-  private getCategoryInfo(queryOrCategory: string): { label: string; searchTerm: string; osmKey?: string; osmVal?: string } {
+  private getCategoryInfo(queryOrCategory: string): {
+    label: string
+    searchTerm: string
+    osmKey?: string
+    osmVal?: string
+  } {
     const q = queryOrCategory.toLowerCase().trim()
     const preset = CATEGORY_PRESETS.find((p) => p.id === q || p.label.toLowerCase() === q)
 

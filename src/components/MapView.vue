@@ -2,6 +2,8 @@
 import { ref, onMounted, watch, onUnmounted } from 'vue'
 import L from 'leaflet'
 import { StartPoint, CenterPoint, TargetPoint, OptimizationMode, MODE_COLORS } from '../types'
+import { haversineDistance } from '../services/providers/osrm-routing'
+import { MousePointerClick, Maximize2, LocateFixed } from 'lucide-vue-next'
 
 const props = defineProps<{
   startPoints: StartPoint[]
@@ -22,28 +24,61 @@ const props = defineProps<{
   activeMode: OptimizationMode
   targetPoints: TargetPoint[]
   selectedTargetId: string | null
+  hoveredTargetId: string | null
   isSettingManualCenter?: boolean
+  isAddingStartPoint?: boolean
 }>()
 
 const emit = defineEmits<{
-  (e: 'map-click', coords: { lat: number; lon: number }): void
+  (e: 'add-start-point-at', coords: { lat: number; lon: number }): void
   (e: 'select-target', target: TargetPoint): void
+  (e: 'deselect-target'): void
   (e: 'select-mode', mode: OptimizationMode): void
   (e: 'set-manual-center', coords: { lat: number; lon: number }): void
   (e: 'cancel-set-manual-center'): void
+  (e: 'toggle-add-start-point'): void
 }>()
 
 const mapContainer = ref<HTMLDivElement | null>(null)
 let map: L.Map | null = null
-let startMarkersLayer = L.layerGroup()
-let centersLayer = L.layerGroup()
-let radiusCircle: L.Circle | null = null
-let targetMarkersLayer = L.layerGroup()
+const startMarkersLayer = L.layerGroup()
+const centersLayer = L.layerGroup()
+const targetMarkersLayer = L.layerGroup()
 
-// Create SVG string for the downward-pointing TriShield marker pin
-function createTriShieldSvg(air: boolean, road: boolean, time: boolean, isSelected: boolean): string {
-  const inactiveFill = '#64748b'
-  const inactiveStroke = '#94a3b8'
+const targetMarkersById = new Map<string, L.Marker>()
+const centerMarkersByMode = new Map<OptimizationMode, L.Marker>()
+let pendingOpenCenterPopup: OptimizationMode | null = null
+let clickTimer: ReturnType<typeof setTimeout> | null = null
+let isLocating = ref(false)
+
+function escapeHtml(value: unknown): string {
+  const str = String(value ?? '')
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function safeHref(url?: string): string | null {
+  if (!url) return null
+  const trimmed = url.trim()
+  if (/^https?:\/\//i.test(trimmed)) return trimmed
+  if (/^[a-z0-9.-]+\.[a-z]{2,}/i.test(trimmed)) return `https://${trimmed}`
+  return null
+}
+
+function createTriShieldSvg(
+  air: boolean,
+  road: boolean,
+  time: boolean,
+  rank: number,
+  isSelected: boolean,
+  isHovered: boolean
+): string {
+  const inactiveFill = '#52525b'
+  const inactiveStroke = '#71717a'
 
   const airFill = air ? '#0284c7' : inactiveFill
   const airStroke = air ? '#38bdf8' : inactiveStroke
@@ -51,43 +86,94 @@ function createTriShieldSvg(air: boolean, road: boolean, time: boolean, isSelect
   const roadFill = road ? '#059669' : inactiveFill
   const roadStroke = road ? '#34d399' : inactiveStroke
 
-  const timeFill = time ? '#ea580c' : inactiveFill
+  const timeFill = time ? '#d97706' : inactiveFill
   const timeStroke = time ? '#fbbf24' : inactiveStroke
 
-  const width = isSelected ? 46 : 34
-  const height = isSelected ? 54 : 40
-  const outerBorderColor = isSelected ? '#facc15' : '#ffffff'
-  const outerBorderWidth = isSelected ? '5.5' : '4'
+  const active = isSelected || isHovered
+  const width = isSelected ? 46 : isHovered ? 40 : 34
+  const height = isSelected ? 54 : isHovered ? 47 : 40
+  const outerBorderColor = isSelected ? '#fafafa' : isHovered ? '#38bdf8' : '#e4e4e7'
+  const outerBorderWidth = isSelected ? '5.5' : isHovered ? '4.8' : '4'
   const glow = isSelected
-    ? 'filter: drop-shadow(0 0 16px rgba(250, 204, 21, 0.95)) drop-shadow(0 4px 8px rgba(0,0,0,0.6));'
-    : 'filter: drop-shadow(0 3px 6px rgba(0,0,0,0.45));'
+    ? 'filter: drop-shadow(0 0 14px rgba(255, 255, 255, 0.55)) drop-shadow(0 4px 8px rgba(0,0,0,0.65));'
+    : isHovered
+      ? 'filter: drop-shadow(0 0 10px rgba(56, 189, 248, 0.75)) drop-shadow(0 4px 6px rgba(0,0,0,0.55));'
+      : 'filter: drop-shadow(0 3px 6px rgba(0,0,0,0.5));'
 
   return `
-    <div style="width: ${width}px; height: ${height}px; display: flex; align-items: center; justify-content: center; cursor: pointer; transition: all 0.2s; ${glow}">
+    <div style="position: relative; width: ${width}px; height: ${height}px; display: flex; align-items: center; justify-content: center; cursor: pointer; transition: all 0.15s; ${glow}">
       <svg viewBox="0 0 100 105" style="width: 100%; height: 100%;">
-        <!-- Outer Base Contour -->
-        <polygon points="8,10 92,10 50,94" fill="#334155" stroke="${outerBorderColor}" stroke-width="${outerBorderWidth}" stroke-linejoin="round" stroke-linecap="round"/>
-        
-        <!-- Facet 1: Top (Air) -->
+        <polygon points="8,10 92,10 50,94" fill="#18181b" stroke="${outerBorderColor}" stroke-width="${outerBorderWidth}" stroke-linejoin="round" stroke-linecap="round"/>
         <polygon points="9,11 91,11 50,46" fill="${airFill}" stroke="${airStroke}" stroke-width="1.2" stroke-linejoin="round"/>
-        
-        <!-- Facet 2: Bottom-Left (Road) -->
         <polygon points="9,11 50,46 50,92" fill="${roadFill}" stroke="${roadStroke}" stroke-width="1.2" stroke-linejoin="round"/>
-        
-        <!-- Facet 3: Bottom-Right (Time) -->
         <polygon points="91,11 50,46 50,92" fill="${timeFill}" stroke="${timeStroke}" stroke-width="1.2" stroke-linejoin="round"/>
-        
-        <!-- Internal Seams -->
-        <line x1="8" y1="10" x2="50" y2="46" stroke="${outerBorderColor}" stroke-width="${isSelected ? '2.5' : '2'}" stroke-linecap="round"/>
-        <line x1="92" y1="10" x2="50" y2="46" stroke="${outerBorderColor}" stroke-width="${isSelected ? '2.5' : '2'}" stroke-linecap="round"/>
-        <line x1="50" y1="46" x2="50" y2="94" stroke="${outerBorderColor}" stroke-width="${isSelected ? '3' : '2.5'}" stroke-linecap="round"/>
-        
-        <!-- Outer Border Highlight -->
+        <line x1="8" y1="10" x2="50" y2="46" stroke="${outerBorderColor}" stroke-width="${active ? '2.5' : '2'}" stroke-linecap="round"/>
+        <line x1="92" y1="10" x2="50" y2="46" stroke="${outerBorderColor}" stroke-width="${active ? '2.5' : '2'}" stroke-linecap="round"/>
+        <line x1="50" y1="46" x2="50" y2="94" stroke="${outerBorderColor}" stroke-width="${active ? '3' : '2.5'}" stroke-linecap="round"/>
         <polygon points="8,10 92,10 50,94" fill="none" stroke="${outerBorderColor}" stroke-width="${isSelected ? '4' : '3'}" stroke-linejoin="round"/>
-        
-        <!-- Center Accent Dot -->
-        <circle cx="50" cy="46" r="3.5" fill="${outerBorderColor}" stroke="#1e293b" stroke-width="1"/>
+        <circle cx="50" cy="46" r="3.5" fill="${outerBorderColor}" stroke="#09090b" stroke-width="1"/>
       </svg>
+      <span style="position: absolute; top: -6px; right: -6px; min-width: 17px; height: 17px; padding: 0 4px; border-radius: 9999px; background: ${isSelected ? '#fafafa' : '#09090b'}; color: ${isSelected ? '#09090b' : '#fafafa'}; border: 1.5px solid ${isSelected ? '#09090b' : '#d4d4d8'}; font-size: 10px; font-weight: 700; line-height: 14px; text-align: center; box-shadow: 0 2px 4px rgba(0,0,0,0.5);">
+        ${rank}
+      </span>
+    </div>
+  `
+}
+
+function getTargetIcon(target: TargetPoint, rank: number, isSelected: boolean, isHovered: boolean): L.DivIcon {
+  const iconHtml = createTriShieldSvg(
+    target.metrics.air.qualifies,
+    target.metrics.road.qualifies,
+    target.metrics.time.qualifies,
+    rank,
+    isSelected,
+    isHovered
+  )
+  const size: [number, number] = isSelected ? [46, 54] : isHovered ? [40, 47] : [34, 40]
+  const anchor: [number, number] = isSelected ? [23, 53] : isHovered ? [20, 46] : [17, 39]
+
+  return L.divIcon({
+    html: iconHtml,
+    className: isSelected ? 'marker-highlight' : '',
+    iconSize: size,
+    iconAnchor: anchor,
+    popupAnchor: [0, -anchor[1]],
+  })
+}
+
+function buildTargetPopupHtml(target: TargetPoint, rank: number): string {
+  const safeName = escapeHtml(target.name)
+  const safeCategory = escapeHtml(target.category)
+  const safeAddress = target.address ? escapeHtml(target.address) : ''
+  const safeHours = target.openingHours?.raw ? escapeHtml(target.openingHours.raw) : ''
+  const safePhone = target.phone ? escapeHtml(target.phone) : ''
+  const safeWeb = safeHref(target.website)
+  const osmUrl = `https://www.openstreetmap.org/?mlat=${target.lat}&mlon=${target.lon}#map=17/${target.lat}/${target.lon}`
+  const gmapsUrl = `https://www.google.com/maps/search/?api=1&query=${target.lat},${target.lon}`
+
+  return `
+    <div style="font-family: inherit; min-width: 220px; max-width: 270px;">
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; font-size: 11px;">
+        <span style="color: #a1a1aa; font-weight: 600;">#${rank} · ${safeCategory}</span>
+        <span style="color: #e4e4e7; font-weight: 600; font-variant-numeric: tabular-nums;">Score ${target.compositeScore}</span>
+      </div>
+      <div style="font-weight: 600; font-size: 14px; color: #fafafa; margin-top: 2px;">${safeName}</div>
+      ${safeAddress ? `<div style="font-size: 11px; color: #a1a1aa; margin-top: 2px;">${safeAddress}</div>` : ''}
+
+      <div style="display: flex; gap: 10px; margin-top: 8px; font-size: 11px; font-weight: 500;">
+        <span style="color: ${target.metrics.air.qualifies ? '#38bdf8' : '#52525b'};">● Air</span>
+        <span style="color: ${target.metrics.road.qualifies ? '#34d399' : '#52525b'};">● Road</span>
+        <span style="color: ${target.metrics.time.qualifies ? '#fbbf24' : '#52525b'};">● Time</span>
+      </div>
+
+      ${safeHours ? `<div style="font-size: 11px; color: #d4d4d8; margin-top: 6px; padding-top: 6px; border-top: 1px solid rgba(255,255,255,0.08);">${safeHours}</div>` : ''}
+      ${safePhone ? `<div style="font-size: 11px; color: #d4d4d8; margin-top: 4px;"><a href="tel:${safePhone}" style="color: #e4e4e7; text-decoration: none;">${safePhone}</a></div>` : ''}
+
+      <div style="display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; padding-top: 6px; border-top: 1px solid rgba(255,255,255,0.08); font-size: 11px;">
+        ${safeWeb ? `<a href="${escapeHtml(safeWeb)}" target="_blank" rel="noopener noreferrer" style="color: #fafafa; text-decoration: none; font-weight: 600;">Website ↗</a>` : ''}
+        <a href="${gmapsUrl}" target="_blank" rel="noopener noreferrer" style="color: #d4d4d8; text-decoration: none; font-weight: 500;">Directions ↗</a>
+        <a href="${osmUrl}" target="_blank" rel="noopener noreferrer" style="color: #a1a1aa; text-decoration: none; font-weight: 500;">OSM ↗</a>
+      </div>
     </div>
   `
 }
@@ -95,92 +181,76 @@ function createTriShieldSvg(air: boolean, road: boolean, time: boolean, isSelect
 onMounted(() => {
   if (!mapContainer.value) return
 
-  // Default initial center: Berlin or Europe center
-  const defaultLat = 52.5200
-  const defaultLon = 13.4050
-
   map = L.map(mapContainer.value, {
-    center: [defaultLat, defaultLon],
+    center: [52.5200, 13.4050],
     zoom: 12,
     zoomControl: false,
   })
 
-  // Free, keyless official OpenStreetMap tiles
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
     maxZoom: 19,
-    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a> contributors',
+    attribution:
+      '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a> contributors',
   }).addTo(map)
 
-  // Zoom control top right
   L.control.zoom({ position: 'topright' }).addTo(map)
 
-  // Add layers to map
   startMarkersLayer.addTo(map)
   centersLayer.addTo(map)
   targetMarkersLayer.addTo(map)
 
-  // Map click listener
-  map.on('click', (e: L.LeafletMouseEvent) => {
-    if (props.isSettingManualCenter) {
-      emit('set-manual-center', { lat: e.latlng.lat, lon: e.latlng.lng })
-    } else {
-      emit('map-click', { lat: e.latlng.lat, lon: e.latlng.lng })
+  // Cancel single-click action if user is double-clicking to zoom
+  map.on('dblclick', () => {
+    if (clickTimer) {
+      clearTimeout(clickTimer)
+      clickTimer = null
     }
   })
 
-  // Attempt browser geolocation if available
-  if (navigator.geolocation) {
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        if (map && props.startPoints.length === 0) {
-          map.setView([pos.coords.latitude, pos.coords.longitude], 12)
-        }
-      },
-      () => {},
-      { timeout: 4000 }
-    )
-  }
+  map.on('click', (e: L.LeafletMouseEvent) => {
+    if (clickTimer) clearTimeout(clickTimer)
+    const latlng = e.latlng
+    clickTimer = setTimeout(() => {
+      clickTimer = null
+      if (props.isSettingManualCenter) {
+        emit('set-manual-center', { lat: latlng.lat, lon: latlng.lng })
+      } else if (props.isAddingStartPoint) {
+        emit('add-start-point-at', { lat: latlng.lat, lon: latlng.lng })
+      } else {
+        emit('deselect-target')
+        map?.closePopup()
+      }
+    }, 210)
+  })
 
-  updateMap()
+  // Right-click anywhere on the map to add a Start-Point quickly
+  map.on('contextmenu', (e: L.LeafletMouseEvent) => {
+    emit('add-start-point-at', { lat: e.latlng.lat, lon: e.latlng.lng })
+  })
+
+  renderStartPoints()
+  renderCenters()
+  renderTargets()
+  fitMapToBounds()
 })
 
 onUnmounted(() => {
+  if (clickTimer) clearTimeout(clickTimer)
+  targetMarkersById.clear()
+  centerMarkersByMode.clear()
   if (map) {
     map.remove()
     map = null
   }
 })
 
-// Watchers
-watch(
-  () => [
-    props.startPoints,
-    props.activeCenter,
-    props.allCenters,
-    props.visibleCenters,
-    props.radiusKm,
-    props.activeMode,
-    props.targetPoints,
-    props.selectedTargetId,
-    props.isSettingManualCenter,
-  ],
-  () => {
-    updateMap()
-  },
-  { deep: true }
-)
-
-function updateMap() {
+function renderStartPoints() {
   if (!map) return
-
-  // 1. Render Start Point Markers
   startMarkersLayer.clearLayers()
-  const bounds = L.latLngBounds([])
 
   props.startPoints.forEach((sp, idx) => {
-    bounds.extend([sp.lat, sp.lon])
     const iconHtml = `
-      <div style="background-color: ${sp.color}; width: 30px; height: 30px; border-radius: 50%; display: flex; align-items: center; justify-content: center; color: white; font-weight: bold; font-size: 13px; border: 2.5px solid white; box-shadow: 0 4px 8px rgba(0,0,0,0.4);">
+      <div style="background-color: ${escapeHtml(sp.color)}; width: 30px; height: 30px; border-radius: 50%; display: flex; align-items: center; justify-content: center; color: white; font-weight: bold; font-size: 13px; border: 2.5px solid white; box-shadow: 0 4px 8px rgba(0,0,0,0.4);">
         ${idx + 1}
       </div>
     `
@@ -191,31 +261,55 @@ function updateMap() {
       iconAnchor: [15, 15],
     })
 
-    const marker = L.marker([sp.lat, sp.lon], { icon: markerIcon })
-      .bindPopup(`
-        <div style="font-family: inherit;">
-          <div style="font-size: 11px; text-transform: uppercase; color: #94a3b8; font-weight: bold;">Start-Point ${idx + 1}</div>
-          <div style="font-weight: 600; font-size: 13px; color: #f1f5f9; margin-top: 2px;">${sp.name}</div>
-          <div style="font-size: 10px; color: #64748b; margin-top: 2px;">${sp.lat.toFixed(4)}, ${sp.lon.toFixed(4)}</div>
-        </div>
-      `)
+    const marker = L.marker([sp.lat, sp.lon], { icon: markerIcon }).bindPopup(`
+      <div style="font-family: inherit;">
+        <div style="font-size: 11px; text-transform: uppercase; color: #a1a1aa; font-weight: 600;">Location ${idx + 1}</div>
+        <div style="font-weight: 600; font-size: 13px; color: #fafafa; margin-top: 2px;">${escapeHtml(sp.name)}</div>
+        <div style="font-size: 10px; color: #71717a; margin-top: 2px; font-variant-numeric: tabular-nums;">${sp.lat.toFixed(4)}, ${sp.lon.toFixed(4)}</div>
+      </div>
+    `)
     startMarkersLayer.addLayer(marker)
   })
+}
 
-  // 2. Render All Visible Centers & Search Radius Circles Simultaneously
+function renderCenters() {
+  if (!map) return
   centersLayer.clearLayers()
+  centerMarkersByMode.clear()
 
   const modes: OptimizationMode[] = ['air', 'road', 'time', 'manual']
-  modes.forEach((m) => {
-    if (!props.visibleCenters[m]) return
-    const center = props.allCenters[m]
-    if (!center) return
+  const visibleEntries = modes
+    .map((m) => ({ mode: m, center: props.allCenters[m] }))
+    .filter((entry): entry is { mode: OptimizationMode; center: CenterPoint } =>
+      Boolean(props.visibleCenters[entry.mode] && entry.center)
+    )
 
+  const radiusMeters = props.radiusKm * 1000
+  const overlapThreshold = Math.max(150, radiusMeters * 0.03)
+
+  // Group overlapping centers so we can stagger dash offsets when rings overlap
+  const overlapClusters = new Map<OptimizationMode, { idx: number; size: number; hasPrimary: boolean }>()
+  visibleEntries.forEach((entry) => {
+    const overlapping = visibleEntries.filter(
+      (other) =>
+        haversineDistance(entry.center.lat, entry.center.lon, other.center.lat, other.center.lon) <=
+        overlapThreshold
+    )
+    const clusterIdx = overlapping.findIndex((o) => o.mode === entry.mode)
+    const hasPrimary = overlapping.some((o) => o.mode === props.activeMode)
+    overlapClusters.set(entry.mode, {
+      idx: clusterIdx,
+      size: overlapping.length,
+      hasPrimary,
+    })
+  })
+
+  visibleEntries.forEach(({ mode: m, center }) => {
     const centerLatLng = [center.lat, center.lon] as [number, number]
-    bounds.extend(centerLatLng)
-
     const modeColor = MODE_COLORS[m]
     const isPrimaryActive = m === props.activeMode
+    const cluster = overlapClusters.get(m) || { idx: 0, size: 1, hasPrimary: isPrimaryActive }
+    const isOverlapping = cluster.size > 1
 
     let centerIcon: L.DivIcon
     let centerMarker: L.Marker
@@ -225,9 +319,7 @@ function updateMap() {
       const centerIconHtml = `
         <div style="width: ${size}px; height: ${size}px; display: flex; align-items: center; justify-content: center; cursor: grab; filter: drop-shadow(0 0 ${isPrimaryActive ? 14 : 7}px rgba(139, 92, 246, 0.95)) drop-shadow(0 4px 6px rgba(0,0,0,0.5)); transition: transform 0.2s;">
           <svg viewBox="0 0 36 36" width="${size}" height="${size}">
-            <!-- Diamond Shape (Visually distinct from circular A/R/T pins and TriShield) -->
             <polygon points="18,3 33,18 18,33 3,18" fill="#8b5cf6" stroke="#ffffff" stroke-width="${isPrimaryActive ? 3 : 2}" stroke-linejoin="round"/>
-            <!-- Center Crosshair Reticle -->
             <circle cx="18" cy="18" r="7.5" fill="none" stroke="#ffffff" stroke-width="1.8"/>
             <circle cx="18" cy="18" r="2.8" fill="#ffffff"/>
             <line x1="18" y1="4" x2="18" y2="9" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>
@@ -252,31 +344,32 @@ function updateMap() {
         <div style="font-family: inherit;">
           <div style="display: flex; align-items: center; gap: 6px;">
             <span style="width: 8px; height: 8px; transform: rotate(45deg); background: #8b5cf6; display: inline-block;"></span>
-            <span style="font-size: 11px; text-transform: uppercase; color: #a78bfa; font-weight: bold;">${center.label || 'Manual Center Point'}</span>
+            <span style="font-size: 11px; text-transform: uppercase; color: #c4b5fd; font-weight: 600;">${escapeHtml(center.label || 'Custom Center')}</span>
           </div>
-          <div style="font-size: 12px; color: #cbd5e1; margin-top: 4px;">Search Radius: <strong>${props.radiusKm} km</strong></div>
-          <div style="font-size: 10px; color: #94a3b8; margin-top: 2px;">${center.lat.toFixed(5)}, ${center.lon.toFixed(5)}</div>
-          <div style="font-size: 10px; color: #a78bfa; font-weight: 500; margin-top: 4px;">✥ Drag pin or click map to relocate</div>
-          ${isPrimaryActive ? '<div style="font-size: 10px; color: #c084fc; font-weight: bold; margin-top: 3px;">★ Active Search Center</div>' : ''}
+          <div style="font-size: 12px; color: #d4d4d8; margin-top: 4px;">Search radius: <strong>${props.radiusKm} km</strong></div>
+          <div style="font-size: 10px; color: #a1a1aa; margin-top: 2px; font-variant-numeric: tabular-nums;">${center.lat.toFixed(5)}, ${center.lon.toFixed(5)}</div>
+          <div style="font-size: 10px; color: #c4b5fd; font-weight: 500; margin-top: 4px;">Drag pin to relocate</div>
+          ${isPrimaryActive ? '<div style="font-size: 10px; color: #fafafa; font-weight: 600; margin-top: 3px;">Active search center</div>' : ''}
         </div>
       `)
 
-      centerMarker.on('dragend', (e: any) => {
-        const latLng = e.target.getLatLng()
+      centerMarker.on('dragend', (e: L.DragEndEvent) => {
+        const latLng = (e.target as L.Marker).getLatLng()
         emit('set-manual-center', { lat: latLng.lat, lon: latLng.lng })
       })
     } else {
       const modeLetter = m === 'air' ? 'A' : m === 'road' ? 'R' : 'T'
+      const markerSize = isPrimaryActive ? 28 : 24
       const centerIconHtml = `
-        <div style="width: ${isPrimaryActive ? 28 : 24}px; height: ${isPrimaryActive ? 28 : 24}px; border-radius: 50%; background: ${modeColor}; border: ${isPrimaryActive ? 3.5 : 2.5}px solid white; box-shadow: 0 0 ${isPrimaryActive ? 14 : 8}px ${modeColor}; display: flex; align-items: center; justify-content: center; font-size: ${isPrimaryActive ? 12 : 10}px; font-weight: bold; color: white;">
+        <div style="width: ${markerSize}px; height: ${markerSize}px; border-radius: 50%; background: ${modeColor}; border: ${isPrimaryActive ? 3.5 : 2.5}px solid white; box-shadow: 0 0 ${isPrimaryActive ? 14 : 8}px ${modeColor}; display: flex; align-items: center; justify-content: center; font-size: ${isPrimaryActive ? 12 : 10}px; font-weight: bold; color: white;">
           ${modeLetter}
         </div>
       `
       centerIcon = L.divIcon({
         html: centerIconHtml,
         className: 'center-point-pin',
-        iconSize: [isPrimaryActive ? 28 : 24, isPrimaryActive ? 28 : 24],
-        iconAnchor: [isPrimaryActive ? 14 : 12, isPrimaryActive ? 14 : 12],
+        iconSize: [markerSize, markerSize],
+        iconAnchor: [markerSize / 2, markerSize / 2],
       })
 
       centerMarker = L.marker(centerLatLng, {
@@ -286,99 +379,206 @@ function updateMap() {
         <div style="font-family: inherit;">
           <div style="display: flex; align-items: center; gap: 6px;">
             <span style="width: 8px; height: 8px; border-radius: 50%; background: ${modeColor};"></span>
-            <span style="font-size: 11px; text-transform: uppercase; color: ${modeColor}; font-weight: bold;">${center.label}</span>
+            <span style="font-size: 11px; text-transform: uppercase; color: ${modeColor}; font-weight: 600;">${escapeHtml(center.label)}</span>
           </div>
-          <div style="font-size: 12px; color: #cbd5e1; margin-top: 4px;">Search Radius: <strong>${props.radiusKm} km</strong></div>
-          ${isPrimaryActive ? '<div style="font-size: 10px; color: #38bdf8; font-weight: bold; margin-top: 3px;">★ Active Search Center</div>' : ''}
+          <div style="font-size: 12px; color: #d4d4d8; margin-top: 4px;">Search radius: <strong>${props.radiusKm} km</strong></div>
+          ${isPrimaryActive ? '<div style="font-size: 10px; color: #fafafa; font-weight: 600; margin-top: 3px;">Active search center</div>' : ''}
         </div>
       `)
     }
 
-    centerMarker.on('click', () => {
-      emit('select-mode', m)
+    centerMarker.on('click', (ev) => {
+      L.DomEvent.stopPropagation(ev)
+      pendingOpenCenterPopup = m
+      if (m !== props.activeMode) {
+        emit('select-mode', m)
+      } else {
+        centerMarker.openPopup()
+      }
     })
     centersLayer.addLayer(centerMarker)
+    centerMarkersByMode.set(m, centerMarker)
 
-    // Radius Circle around this center
+    // Keep all 4 rings distinct; stagger dashes & avoid stacked fills only when rings overlap
+    const dashLen = 10
+    const gapLen = Math.max(8, (cluster.size - 1) * 10)
+    const dashArray = isOverlapping
+      ? `${dashLen}, ${gapLen}`
+      : m === 'manual'
+        ? isPrimaryActive ? '8, 6' : '4, 6'
+        : isPrimaryActive ? '6, 6' : '3, 6'
+    const dashOffset = isOverlapping ? String(cluster.idx * (dashLen + 2)) : '0'
+    const shouldFill = isOverlapping
+      ? (cluster.hasPrimary ? isPrimaryActive : cluster.idx === 0)
+      : true
+
     const circle = L.circle(centerLatLng, {
-      radius: props.radiusKm * 1000,
+      radius: radiusMeters,
       color: modeColor,
-      weight: isPrimaryActive ? 2.5 : 1.5,
-      opacity: isPrimaryActive ? 0.95 : 0.6,
-      dashArray: m === 'manual' ? (isPrimaryActive ? '8, 6' : '4, 6') : (isPrimaryActive ? '6, 6' : '3, 6'),
+      weight: isPrimaryActive ? 2.5 : isOverlapping ? 2.0 : 1.5,
+      opacity: isPrimaryActive ? 0.95 : isOverlapping ? 0.85 : 0.6,
+      dashArray,
+      dashOffset,
       fillColor: modeColor,
-      fillOpacity: isPrimaryActive ? (m === 'manual' ? 0.10 : 0.09) : 0.04,
+      fillOpacity: shouldFill ? (isPrimaryActive ? 0.09 : 0.03) : 0,
+      interactive: false,
     })
     centersLayer.addLayer(circle)
-    bounds.extend(circle.getBounds())
   })
 
-  // 3. Render Target Point Markers with TriShield Icon
+  if (pendingOpenCenterPopup) {
+    const markerToOpen = centerMarkersByMode.get(pendingOpenCenterPopup)
+    pendingOpenCenterPopup = null
+    if (markerToOpen) markerToOpen.openPopup()
+  }
+}
+
+function renderTargets() {
+  if (!map) return
   targetMarkersLayer.clearLayers()
-  props.targetPoints.forEach((target) => {
-    bounds.extend([target.lat, target.lon])
+  targetMarkersById.clear()
+
+  props.targetPoints.forEach((target, idx) => {
+    const rank = idx + 1
     const isSelected = target.id === props.selectedTargetId
+    const isHovered = target.id === props.hoveredTargetId
 
-    const iconHtml = createTriShieldSvg(
-      target.metrics.air.qualifies,
-      target.metrics.road.qualifies,
-      target.metrics.time.qualifies,
-      isSelected
-    )
-
-    const size: [number, number] = isSelected ? [46, 54] : [34, 40]
-    const anchor: [number, number] = isSelected ? [23, 53] : [17, 39]
-
-    const markerIcon = L.divIcon({
-      html: iconHtml,
-      className: isSelected ? 'marker-highlight' : '',
-      iconSize: size,
-      iconAnchor: anchor,
-      popupAnchor: [0, -anchor[1]],
+    const marker = L.marker([target.lat, target.lon], {
+      icon: getTargetIcon(target, rank, isSelected, isHovered),
+      zIndexOffset: isSelected ? 1000 : isHovered ? 850 : 100,
     })
 
-    const marker = L.marker([target.lat, target.lon], { icon: markerIcon, zIndexOffset: isSelected ? 1000 : 100 })
-
-    const popupContent = `
-      <div style="font-family: inherit; min-width: 200px;">
-        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px;">
-          <span style="font-size: 11px; font-weight: bold; padding: 2px 6px; border-radius: 4px; background: #334155; color: #e2e8f0;">${target.category}</span>
-          <span style="font-size: 11px; font-weight: bold; color: #38bdf8;">Score ${target.compositeScore}</span>
-        </div>
-        <div style="font-weight: bold; font-size: 14px; color: #f8fafc; margin-top: 2px;">${target.name}</div>
-        ${target.address ? `<div style="font-size: 11px; color: #94a3b8; margin-top: 2px;">${target.address}</div>` : ''}
-        
-        <div style="display: flex; gap: 4px; margin-top: 8px; font-size: 10px;">
-          <span style="padding: 2px 4px; border-radius: 4px; background: ${target.metrics.air.qualifies ? '#0369a1' : '#334155'}; color: white;">Air</span>
-          <span style="padding: 2px 4px; border-radius: 4px; background: ${target.metrics.road.qualifies ? '#047857' : '#334155'}; color: white;">Road</span>
-          <span style="padding: 2px 4px; border-radius: 4px; background: ${target.metrics.time.qualifies ? '#b45309' : '#334155'}; color: white;">Time</span>
-        </div>
-
-        ${target.openingHours?.raw ? `<div style="font-size: 11px; color: #cbd5e1; margin-top: 6px; padding-top: 6px; border-top: 1px solid #334155;">🕒 ${target.openingHours.raw}</div>` : ''}
-      </div>
-    `
-
-    marker.bindPopup(popupContent)
-    marker.on('click', () => {
+    marker.bindPopup(buildTargetPopupHtml(target, rank))
+    marker.on('click', (ev) => {
+      L.DomEvent.stopPropagation(ev)
       emit('select-target', target)
     })
 
     targetMarkersLayer.addLayer(marker)
+    targetMarkersById.set(target.id, marker)
     if (isSelected) {
       marker.openPopup()
     }
   })
+}
 
-  // Fit bounds if we have points and not manually interacting
-  if (bounds.isValid() && (props.startPoints.length > 0 || props.targetPoints.length > 0)) {
+function updateTargetMarkerStyles(idsToUpdate: (string | null)[]) {
+  const uniqueIds = new Set(idsToUpdate.filter((id): id is string => Boolean(id)))
+  uniqueIds.forEach((id) => {
+    const idx = props.targetPoints.findIndex((t) => t.id === id)
+    if (idx === -1) return
+    const target = props.targetPoints[idx]
+    const marker = targetMarkersById.get(id)
+    if (!marker) return
+
+    const isSelected = id === props.selectedTargetId
+    const isHovered = id === props.hoveredTargetId
+    marker.setIcon(getTargetIcon(target, idx + 1, isSelected, isHovered))
+    marker.setZIndexOffset(isSelected ? 1000 : isHovered ? 850 : 100)
+    if (isSelected) {
+      marker.openPopup()
+    }
+  })
+}
+
+function fitMapToBounds() {
+  if (!map) return
+  const bounds = L.latLngBounds([])
+
+  props.startPoints.forEach((sp) => bounds.extend([sp.lat, sp.lon]))
+
+  const modes: OptimizationMode[] = ['air', 'road', 'time', 'manual']
+  modes.forEach((m) => {
+    if (!props.visibleCenters[m]) return
+    const c = props.allCenters[m]
+    if (!c) return
+    bounds.extend([c.lat, c.lon])
+    const latDelta = (props.radiusKm * 1000) / 111320
+    const lonDelta =
+      (props.radiusKm * 1000) / (111320 * Math.max(Math.cos((c.lat * Math.PI) / 180), 0.1))
+    bounds.extend([c.lat + latDelta, c.lon + lonDelta])
+    bounds.extend([c.lat - latDelta, c.lon - lonDelta])
+  })
+
+  props.targetPoints.forEach((t) => bounds.extend([t.lat, t.lon]))
+
+  if (bounds.isValid() && (props.startPoints.length > 0 || props.targetPoints.length > 0 || props.activeCenter)) {
     map.fitBounds(bounds, { padding: [50, 50], maxZoom: 14 })
   }
 }
+
+const locateMe = () => {
+  if (!navigator.geolocation || !map) return
+  isLocating.value = true
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      isLocating.value = false
+      map?.setView([pos.coords.latitude, pos.coords.longitude], 13, { animate: true })
+    },
+    () => {
+      isLocating.value = false
+    },
+    { timeout: 5000 }
+  )
+}
+
+// Separate granular watchers so selection/hover never rebuilds layers or resets viewport
+watch(
+  () => props.startPoints,
+  () => {
+    renderStartPoints()
+    fitMapToBounds()
+  },
+  { deep: true }
+)
+
+watch(
+  () => [props.allCenters, props.visibleCenters, props.radiusKm, props.activeMode],
+  () => {
+    renderCenters()
+  },
+  { deep: true }
+)
+
+watch(
+  () => props.targetPoints,
+  () => {
+    renderTargets()
+    if (props.targetPoints.length > 0) {
+      fitMapToBounds()
+    }
+  }
+)
+
+watch(
+  () => props.selectedTargetId,
+  (newId, oldId) => {
+    updateTargetMarkerStyles([oldId, newId])
+    if (!newId && map) {
+      map.closePopup()
+    }
+  }
+)
+
+watch(
+  () => props.hoveredTargetId,
+  (newId, oldId) => {
+    updateTargetMarkerStyles([oldId, newId])
+  }
+)
 
 defineExpose({
   panTo(lat: number, lon: number, zoom = 15) {
     if (map) {
       map.setView([lat, lon], zoom, { animate: true })
+    }
+  },
+  fitView() {
+    fitMapToBounds()
+  },
+  invalidateSize() {
+    if (map) {
+      map.invalidateSize()
     }
   },
 })
@@ -390,31 +590,78 @@ defineExpose({
     <div
       ref="mapContainer"
       class="w-full h-full z-0"
-      :class="{ 'cursor-crosshair': isSettingManualCenter }"
+      :class="{ 'cursor-crosshair': isSettingManualCenter || isAddingStartPoint }"
     ></div>
 
-    <!-- Active Manual Center Placement Banner -->
-    <div v-if="isSettingManualCenter" class="absolute top-4 left-1/2 -translate-x-1/2 z-20">
-      <div class="bg-violet-950/95 border border-violet-500/80 px-4 py-2 rounded-xl shadow-2xl flex items-center gap-3 text-violet-100 text-xs font-semibold backdrop-blur-md ring-2 ring-violet-500/40">
-        <span class="w-2.5 h-2.5 rounded-full bg-violet-400 animate-ping"></span>
-        <span>Click anywhere on the map to set the <strong>Manual Center Point</strong></span>
+    <!-- Active Placement Banners -->
+    <div v-if="isSettingManualCenter" class="absolute top-4 left-1/2 -translate-x-1/2 z-20 max-w-[92%]">
+      <div class="bg-zinc-950/95 border border-violet-400/50 px-4 py-2 rounded-lg shadow-2xl flex items-center gap-3 text-zinc-100 text-xs font-medium backdrop-blur-md">
+        <span class="w-2 h-2 rounded-full bg-violet-400 shrink-0"></span>
+        <span>Click anywhere on the map to set the <strong class="text-white">Custom Center</strong></span>
         <button
           type="button"
           @click="emit('cancel-set-manual-center')"
-          class="ml-2 px-2.5 py-1 rounded-lg bg-violet-800 hover:bg-violet-700 text-white text-[11px] font-medium border border-violet-600 transition-colors"
+          class="ml-1 px-2.5 py-1 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-[11px] font-medium border border-white/10 transition-colors shrink-0"
         >
           Cancel
         </button>
       </div>
     </div>
 
-    <!-- Map Click Guidance Hint -->
-    <div class="absolute bottom-4 left-4 z-10 pointer-events-none">
-      <div class="bg-slate-900/85 backdrop-blur-md border border-slate-700/80 px-3 py-1.5 rounded-xl shadow-lg text-xs text-slate-300 flex items-center gap-2">
-        <span class="w-2 h-2 rounded-full" :class="isSettingManualCenter ? 'bg-violet-400 animate-ping' : 'bg-emerald-400 animate-ping'"></span>
-        <span v-if="isSettingManualCenter">Click on the map to set the <strong>Manual Center Point</strong></span>
-        <span v-else>Click anywhere on the map to add a <strong>Start-Point</strong></span>
+    <div v-else-if="isAddingStartPoint" class="absolute top-4 left-1/2 -translate-x-1/2 z-20 max-w-[92%]">
+      <div class="bg-zinc-950/95 border border-emerald-400/50 px-4 py-2 rounded-lg shadow-2xl flex items-center gap-3 text-zinc-100 text-xs font-medium backdrop-blur-md">
+        <span class="w-2 h-2 rounded-full bg-emerald-400 shrink-0"></span>
+        <span>Click on the map to place a <strong class="text-white">starting location</strong></span>
+        <button
+          type="button"
+          @click="emit('toggle-add-start-point')"
+          class="ml-1 px-2.5 py-1 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-[11px] font-medium border border-white/10 transition-colors shrink-0"
+        >
+          Done
+        </button>
       </div>
+    </div>
+
+    <!-- Bottom-Right Quick Map Controls (Fit View & Locate Me) -->
+    <div class="absolute bottom-8 right-3 z-10 flex flex-col gap-1.5">
+      <button
+        type="button"
+        @click="fitMapToBounds"
+        class="p-2 rounded-lg bg-zinc-950/90 hover:bg-zinc-900 border border-white/10 text-zinc-200 shadow-lg backdrop-blur-md transition-colors"
+        title="Fit map to all locations and search area"
+      >
+        <Maximize2 class="w-4 h-4" />
+      </button>
+      <button
+        type="button"
+        @click="locateMe"
+        :disabled="isLocating"
+        class="p-2 rounded-lg bg-zinc-950/90 hover:bg-zinc-900 border border-white/10 text-zinc-200 shadow-lg backdrop-blur-md transition-colors disabled:opacity-50"
+        title="Center map on my current location"
+      >
+        <LocateFixed class="w-4 h-4" :class="{ 'text-sky-400': isLocating }" />
+      </button>
+    </div>
+
+    <!-- Bottom-Left Interactive Map Mode Control -->
+    <div class="absolute bottom-4 left-4 z-10 flex items-center gap-2">
+      <button
+        type="button"
+        @click="emit('toggle-add-start-point')"
+        class="px-3 py-1.5 rounded-lg border shadow-lg text-xs font-medium backdrop-blur-md flex items-center gap-2 transition-colors"
+        :class="
+          isAddingStartPoint
+            ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-100'
+            : 'bg-zinc-950/90 hover:bg-zinc-900 border-white/10 text-zinc-200'
+        "
+        title="Toggle click-to-add mode (or right-click anywhere on map)"
+      >
+        <MousePointerClick class="w-3.5 h-3.5" :class="isAddingStartPoint ? 'text-emerald-300' : 'text-zinc-400'" />
+        <span>{{ isAddingStartPoint ? 'Click map to place' : 'Add location on map' }}</span>
+      </button>
+      <span class="hidden md:inline-block bg-zinc-950/85 border border-white/[0.08] px-2.5 py-1.5 rounded-lg text-[11px] text-zinc-400 backdrop-blur-md pointer-events-none">
+        Right-click map to add
+      </span>
     </div>
   </div>
 </template>

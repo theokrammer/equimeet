@@ -8,12 +8,12 @@ export interface GeocodingProvider {
   /**
    * Search for places or addresses matching the query.
    */
-  search(query: string): Promise<Omit<StartPoint, 'color'>[]>
+  search(query: string, signal?: AbortSignal): Promise<Omit<StartPoint, 'color'>[]>
 
   /**
    * Reverse geocode coordinates to a readable address or place name.
    */
-  reverse(lat: number, lon: number): Promise<string>
+  reverse(lat: number, lon: number, signal?: AbortSignal): Promise<string>
 }
 
 /**
@@ -46,6 +46,7 @@ export interface TargetPointProvider {
   searchPOIs(
     center: { lat: number; lon: number },
     radiusMeters: number,
-    queryOrCategory: string
+    queryOrCategory: string,
+    signal?: AbortSignal
   ): Promise<TargetPoint[]>
 }

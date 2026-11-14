@@ -1,44 +1,74 @@
 <script setup lang="ts">
-import { ref, computed, watch, nextTick } from 'vue'
-import { TargetPoint, StartPoint, OptimizationMode, MODE_COLORS } from '../types'
+import { ref, computed, watch, nextTick, onBeforeUpdate } from 'vue'
+import { TargetPoint, StartPoint, OptimizationMode } from '../types'
 import TriShieldIcon from './TriShieldIcon.vue'
 import {
-  Clock,
-  MapPin,
   ChevronDown,
   ChevronUp,
-  Globe,
-  Phone,
-  CheckCircle2,
-  Filter,
-  Sparkles,
-  Trash2,
+  ExternalLink,
+  Share2,
+  RefreshCw,
+  MapPin,
+  Check,
 } from 'lucide-vue-next'
 
 const props = defineProps<{
   targetPoints: TargetPoint[]
   startPoints: StartPoint[]
   selectedTargetId: string | null
+  hoveredTargetId: string | null
   activeMode: OptimizationMode
+  resultsStale?: boolean
+  isSearching?: boolean
+  hasSearched?: boolean
+  trialActive?: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'select-target', target: TargetPoint): void
+  (e: 'hover-target', id: string | null): void
   (e: 'clear-targets'): void
+  (e: 'refresh-search'): void
+  (e: 'share-shortlist'): void
 }>()
 
 const filterMode = ref<'all' | 'multi' | 'air' | 'road' | 'time'>('all')
 const expandedTargetIds = ref<Set<string>>(new Set())
 const itemRefs = ref<Record<string, HTMLElement>>({})
+const copiedNotice = ref(false)
+
+onBeforeUpdate(() => {
+  itemRefs.value = {}
+})
+
+watch(
+  () => props.targetPoints,
+  (newPoints) => {
+    const validIds = new Set(newPoints.map((t) => t.id))
+    const nextExpanded = new Set<string>()
+    expandedTargetIds.value.forEach((id) => {
+      if (validIds.has(id)) nextExpanded.add(id)
+    })
+    expandedTargetIds.value = nextExpanded
+  }
+)
 
 const toggleExpand = (id: string, e: Event) => {
   e.stopPropagation()
-  if (expandedTargetIds.value.has(id)) {
-    expandedTargetIds.value.delete(id)
+  const next = new Set(expandedTargetIds.value)
+  if (next.has(id)) {
+    next.delete(id)
   } else {
-    expandedTargetIds.value.add(id)
+    next.add(id)
   }
+  expandedTargetIds.value = next
 }
+
+const rankMap = computed(() => {
+  const map = new Map<string, number>()
+  props.targetPoints.forEach((t, idx) => map.set(t.id, idx + 1))
+  return map
+})
 
 const filteredPoints = computed(() => {
   if (filterMode.value === 'all') return props.targetPoints
@@ -82,222 +112,296 @@ const formatDistance = (meters: number) => {
 
 const formatDuration = (seconds: number) => {
   const mins = Math.round(seconds / 60)
-  if (mins < 60) return `${mins} min`
+  if (mins < 60) return `${mins}m`
   const hrs = Math.floor(mins / 60)
   const remMins = mins % 60
   return `${hrs}h ${remMins}m`
 }
+
+const safeWebsiteUrl = (url?: string): string | null => {
+  if (!url) return null
+  const trimmed = url.trim()
+  if (/^https?:\/\//i.test(trimmed)) return trimmed
+  if (/^[a-z0-9.-]+\.[a-z]{2,}/i.test(trimmed)) return `https://${trimmed}`
+  return null
+}
+
+const getOsmUrl = (t: TargetPoint) =>
+  `https://www.openstreetmap.org/?mlat=${t.lat}&mlon=${t.lon}#map=17/${t.lat}/${t.lon}`
+
+const getGoogleMapsUrl = (t: TargetPoint) =>
+  `https://www.google.com/maps/search/?api=1&query=${t.lat},${t.lon}`
+
+const onShareClick = () => {
+  emit('share-shortlist')
+  if (props.trialActive) {
+    copiedNotice.value = true
+    setTimeout(() => {
+      copiedNotice.value = false
+    }, 2000)
+  }
+}
 </script>
 
 <template>
-  <div class="flex flex-col h-full space-y-3">
-    <!-- Header & Filter Chips -->
-    <div class="space-y-2">
-      <div class="flex items-center justify-between">
-        <div>
-          <h3 class="text-sm font-semibold uppercase tracking-wider text-slate-400">
-            Target Places ({{ filteredPoints.length }})
+  <section class="flex flex-col flex-1 min-h-0">
+    <!-- Results Header + Filter Bar -->
+    <div class="px-4 py-2.5 border-b border-white/[0.07] space-y-2 shrink-0 bg-zinc-950/80">
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <h3 class="text-xs font-semibold text-zinc-200 whitespace-nowrap">
+            Ranked venues
           </h3>
-          <span class="text-xs text-slate-400">
-            Ranked by multi-mode fairness
+          <span class="text-xs font-mono tabular-nums text-zinc-500">
+            {{ filteredPoints.length }}
           </span>
         </div>
-        <button
-          v-if="targetPoints.length > 0"
-          @click="emit('clear-targets')"
-          class="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-slate-800 hover:bg-rose-950/60 text-slate-400 hover:text-rose-400 rounded-lg border border-slate-700 hover:border-rose-500/50 transition-colors shadow-sm"
-          title="Clear all target places"
-        >
-          <Trash2 class="w-3.5 h-3.5" />
-          Clear Results
-        </button>
+
+        <div class="flex items-center gap-2 shrink-0">
+          <button
+            v-if="targetPoints.length > 0 && resultsStale"
+            type="button"
+            @click="emit('refresh-search')"
+            :disabled="isSearching"
+            class="inline-flex items-center gap-1 text-xs font-medium text-amber-400 hover:text-amber-300 transition-colors"
+          >
+            <RefreshCw class="w-3 h-3" :class="{ 'animate-spin': isSearching }" />
+            <span>Refresh</span>
+          </button>
+
+          <button
+            v-if="targetPoints.length > 0"
+            type="button"
+            @click="onShareClick"
+            class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-white/10 bg-zinc-900 hover:bg-zinc-800 text-xs font-medium text-zinc-200 transition-colors whitespace-nowrap"
+            :title="trialActive ? 'Copy top 3 meetup shortlist' : 'Share shortlist for group voting (Pro trial)'"
+          >
+            <Check v-if="copiedNotice" class="w-3 h-3 text-emerald-400" />
+            <Share2 v-else class="w-3 h-3 text-zinc-400" />
+            <span>{{ copiedNotice ? 'Copied' : 'Share & vote' }}</span>
+          </button>
+        </div>
       </div>
 
-      <!-- Quick Filter Pills -->
-      <div class="flex items-center gap-1.5 overflow-x-auto pb-1 text-xs">
+      <!-- Segmented Filter Control -->
+      <div v-if="targetPoints.length > 0" class="flex items-center gap-1 p-0.5 rounded-lg bg-zinc-900 border border-white/[0.06] overflow-x-auto text-[11px]">
         <button
+          type="button"
           @click="filterMode = 'all'"
-          class="px-2.5 py-1 rounded-lg border transition-colors whitespace-nowrap"
-          :class="filterMode === 'all' ? 'bg-slate-700 border-slate-500 text-white font-medium' : 'bg-slate-800/60 border-slate-700 text-slate-400 hover:text-slate-200'"
+          class="px-2 py-1 rounded-md transition-colors whitespace-nowrap font-medium"
+          :class="filterMode === 'all' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'"
         >
-          All ({{ targetPoints.length }})
+          All
         </button>
-
         <button
+          type="button"
           @click="filterMode = 'multi'"
-          class="px-2.5 py-1 rounded-lg border transition-colors whitespace-nowrap flex items-center gap-1"
-          :class="filterMode === 'multi' ? 'bg-indigo-950/80 border-indigo-500 text-indigo-300 font-medium' : 'bg-slate-800/60 border-slate-700 text-slate-400 hover:text-slate-200'"
+          class="px-2 py-1 rounded-md transition-colors whitespace-nowrap font-medium"
+          :class="filterMode === 'multi' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'"
         >
-          <Sparkles class="w-3 h-3 text-indigo-400" />
-          Multi-Qualified
+          Best overall
         </button>
-
         <button
+          type="button"
           @click="filterMode = 'air'"
-          class="px-2.5 py-1 rounded-lg border transition-colors whitespace-nowrap"
-          :class="filterMode === 'air' ? 'bg-sky-950/80 border-sky-500 text-sky-300 font-medium' : 'bg-slate-800/60 border-slate-700 text-slate-400 hover:text-slate-200'"
+          class="px-2 py-1 rounded-md transition-colors whitespace-nowrap font-medium"
+          :class="filterMode === 'air' ? 'bg-zinc-800 text-sky-300' : 'text-zinc-400 hover:text-zinc-200'"
         >
           Air
         </button>
-
         <button
+          type="button"
           @click="filterMode = 'road'"
-          class="px-2.5 py-1 rounded-lg border transition-colors whitespace-nowrap"
-          :class="filterMode === 'road' ? 'bg-emerald-950/80 border-emerald-500 text-emerald-300 font-medium' : 'bg-slate-800/60 border-slate-700 text-slate-400 hover:text-slate-200'"
+          class="px-2 py-1 rounded-md transition-colors whitespace-nowrap font-medium"
+          :class="filterMode === 'road' ? 'bg-zinc-800 text-emerald-300' : 'text-zinc-400 hover:text-zinc-200'"
         >
           Road
         </button>
-
         <button
+          type="button"
           @click="filterMode = 'time'"
-          class="px-2.5 py-1 rounded-lg border transition-colors whitespace-nowrap"
-          :class="filterMode === 'time' ? 'bg-amber-950/80 border-amber-500 text-amber-300 font-medium' : 'bg-slate-800/60 border-slate-700 text-slate-400 hover:text-slate-200'"
+          class="px-2 py-1 rounded-md transition-colors whitespace-nowrap font-medium"
+          :class="filterMode === 'time' ? 'bg-zinc-800 text-amber-300' : 'text-zinc-400 hover:text-zinc-200'"
         >
-          Time
+          Drive time
         </button>
+      </div>
+    </div>
+
+    <!-- Loading Skeleton State -->
+    <div v-if="isSearching" class="flex-1 overflow-y-auto divide-y divide-white/[0.06]">
+      <div v-for="n in 4" :key="n" class="px-4 py-3.5 space-y-2 animate-pulse">
+        <div class="h-4 w-2/3 bg-zinc-800 rounded"></div>
+        <div class="h-3 w-1/2 bg-zinc-900 rounded"></div>
+        <div class="h-3 w-3/4 bg-zinc-900 rounded"></div>
       </div>
     </div>
 
     <!-- Empty State -->
     <div
-      v-if="filteredPoints.length === 0"
-      class="flex flex-col items-center justify-center p-8 text-center rounded-2xl bg-slate-800/40 border border-slate-800 text-slate-400 space-y-2"
+      v-else-if="filteredPoints.length === 0"
+      class="flex-1 flex flex-col items-center justify-center p-6 text-center text-zinc-400 space-y-2"
     >
-      <MapPin class="w-8 h-8 text-slate-400" />
-      <p class="text-sm font-medium text-slate-300">No target places found</p>
-      <p class="text-xs text-slate-400">
-        Try adjusting the search radius or category filter.
+      <MapPin class="w-5 h-5 text-zinc-600" />
+      <p class="text-xs font-medium text-zinc-300">
+        {{ hasSearched ? 'No matching venues inside this radius' : 'Finding balanced venues...' }}
+      </p>
+      <p class="text-xs text-zinc-500 max-w-xs">
+        {{ hasSearched ? 'Try increasing the search radius, changing the category, or resetting filters.' : 'Select a category and click Find spots to compare commute fairness.' }}
       </p>
     </div>
 
-    <!-- Target Points List -->
-    <div class="flex-1 overflow-y-auto space-y-2.5 pr-1">
+    <!-- Zero-Pill Venue List -->
+    <div v-else class="flex-1 overflow-y-auto divide-y divide-white/[0.06]">
       <div
         v-for="target in filteredPoints"
         :key="target.id"
         :ref="(el) => { if (el) itemRefs[target.id] = el as HTMLElement }"
         @click="emit('select-target', target)"
-        class="p-3.5 rounded-xl border transition-all cursor-pointer group"
+        @mouseenter="emit('hover-target', target.id)"
+        @mouseleave="emit('hover-target', null)"
+        class="px-4 py-3.5 cursor-pointer transition-colors"
         :class="[
           selectedTargetId === target.id
-            ? 'bg-slate-800/95 border-amber-400 ring-2 ring-amber-400/50 shadow-lg shadow-amber-500/10'
-            : 'bg-slate-800/60 border-slate-700/70 hover:border-slate-600 hover:bg-slate-800/80'
+            ? 'bg-zinc-900'
+            : hoveredTargetId === target.id
+              ? 'bg-zinc-900/60'
+              : 'hover:bg-zinc-900/40'
         ]"
       >
-        <!-- Top Row: Name, Category, TriShield -->
+        <!-- Row 1: Rank + Title + TriShield -->
         <div class="flex items-start justify-between gap-3">
           <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-2 mb-1">
-              <span class="text-xs font-semibold px-2 py-0.5 rounded-md bg-slate-700/80 text-slate-300 border border-slate-600">
-                {{ target.category }}
-              </span>
-              <span class="text-[11px] font-bold text-sky-400 bg-sky-950/60 px-1.5 py-0.5 rounded">
-                Score {{ target.compositeScore }}
-              </span>
-            </div>
             <h4
-              class="text-sm font-bold truncate transition-colors"
-              :class="selectedTargetId === target.id ? 'text-amber-300' : 'text-slate-100 group-hover:text-sky-300'"
+              class="text-sm font-semibold truncate transition-colors"
+              :class="selectedTargetId === target.id ? 'text-white' : 'text-zinc-100'"
             >
-              {{ target.name }}
+              <span class="font-mono tabular-nums text-zinc-500 font-normal mr-1.5">#{{ rankMap.get(target.id) }}</span>
+              <span>{{ target.name }}</span>
             </h4>
-            <p v-if="target.address" class="text-xs text-slate-400 truncate mt-0.5">
-              {{ target.address }}
-            </p>
+
+            <!-- Clean Unboxed Metadata Line -->
+            <div class="mt-0.5 flex items-center flex-wrap gap-x-1.5 text-xs text-zinc-400">
+              <span>{{ target.category }}</span>
+              <span v-if="target.address" aria-hidden="true">·</span>
+              <span v-if="target.address" class="truncate max-w-[230px]">{{ target.address }}</span>
+            </div>
           </div>
 
-          <!-- TriShield Visual Indicator -->
-          <div class="flex-shrink-0 flex flex-col items-center gap-1">
+          <div class="shrink-0 flex items-center gap-2">
+            <span
+              class="font-mono tabular-nums text-xs font-medium text-zinc-300"
+              title="Fairness index (0–100)"
+            >
+              {{ target.compositeScore }}
+            </span>
             <TriShieldIcon
               :air="target.metrics.air.qualifies"
               :road="target.metrics.road.qualifies"
               :time="target.metrics.time.qualifies"
-              :size="selectedTargetId === target.id ? 38 : 32"
-              :highlighted="selectedTargetId === target.id"
+              :size="24"
+              :highlighted="selectedTargetId === target.id || hoveredTargetId === target.id"
             />
           </div>
         </div>
 
-        <!-- Mode Qualification Badges -->
-        <div class="flex items-center gap-1.5 mt-2.5 pt-2 border-t border-slate-700/50 text-[11px]">
-          <!-- Air Tag -->
-          <span
-            class="px-2 py-0.5 rounded-md font-medium transition-all"
-            :class="target.metrics.air.qualifies ? 'bg-sky-950/80 text-sky-300 border border-sky-500/50' : 'text-slate-400 opacity-60'"
-          >
-            Air: ~{{ formatDistance(target.metrics.air.mean) }}
+        <!-- Row 2: Tabular Travel Summary -->
+        <div class="mt-2 flex items-center flex-wrap gap-x-2 gap-y-1 text-xs font-mono tabular-nums">
+          <span :class="target.metrics.time.qualifies ? 'text-amber-300' : 'text-zinc-400'">
+            {{ formatDuration(target.metrics.time.mean) }} avg
           </span>
-
-          <!-- Road Tag -->
-          <span
-            class="px-2 py-0.5 rounded-md font-medium transition-all"
-            :class="target.metrics.road.qualifies ? 'bg-emerald-950/80 text-emerald-300 border border-emerald-500/50' : 'text-slate-400 opacity-60'"
-          >
-            Road: ~{{ formatDistance(target.metrics.road.mean) }}
+          <span class="text-zinc-600" aria-hidden="true">·</span>
+          <span :class="target.metrics.road.qualifies ? 'text-emerald-300' : 'text-zinc-400'">
+            {{ formatDistance(target.metrics.road.mean) }} road
           </span>
-
-          <!-- Time Tag -->
-          <span
-            class="px-2 py-0.5 rounded-md font-medium transition-all"
-            :class="target.metrics.time.qualifies ? 'bg-amber-950/80 text-amber-300 border border-amber-500/50' : 'text-slate-400 opacity-60'"
-          >
-            Time: ~{{ formatDuration(target.metrics.time.mean) }}
+          <span class="text-zinc-600" aria-hidden="true">·</span>
+          <span :class="target.metrics.air.qualifies ? 'text-sky-300' : 'text-zinc-500'">
+            {{ formatDistance(target.metrics.air.mean) }} air
+          </span>
+          <span v-if="startPoints.length >= 2" class="text-zinc-600" aria-hidden="true">·</span>
+          <span v-if="startPoints.length >= 2" class="text-zinc-500">
+            ±{{ formatDuration(target.metrics.time.stdDev) }} spread
           </span>
         </div>
 
-        <!-- Opening Hours (if present) -->
-        <div v-if="target.openingHours?.raw" class="mt-2 flex items-center gap-1.5 text-xs text-slate-300 bg-slate-900/40 p-1.5 rounded-lg border border-slate-700/30">
-          <Clock class="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
-          <span class="truncate font-mono text-[11px]">{{ target.openingHours.raw }}</span>
-        </div>
-
-        <!-- Accordion Toggle: Individual Trip Details -->
-        <div class="mt-2.5">
+        <!-- Row 3: Actions & Expandable Attendee Breakdown -->
+        <div class="mt-2 flex items-center justify-between gap-2 text-xs">
           <button
+            v-if="startPoints.length > 0"
+            type="button"
             @click="toggleExpand(target.id, $event)"
-            class="text-[11px] text-sky-400 hover:text-sky-300 flex items-center gap-1 font-medium transition-colors"
+            class="text-zinc-400 hover:text-white inline-flex items-center gap-1 transition-colors"
           >
-            <span>{{ expandedTargetIds.has(target.id) ? 'Hide participant trips' : 'Show trip per attendee' }}</span>
+            <span>{{ expandedTargetIds.has(target.id) ? 'Hide commute split' : 'Commute per person' }}</span>
             <component :is="expandedTargetIds.has(target.id) ? ChevronUp : ChevronDown" class="w-3 h-3" />
           </button>
+          <span v-else class="text-zinc-500">From custom center</span>
 
-          <!-- Expanded Participant Breakdown -->
-          <div
-            v-if="expandedTargetIds.has(target.id)"
-            class="mt-2 space-y-1.5 pt-2 border-t border-slate-700/60"
-          >
-            <div
-              v-for="(sp, spIdx) in startPoints"
-              :key="sp.id"
-              class="flex items-center justify-between text-[11px] bg-slate-900/60 px-2.5 py-1.5 rounded-lg"
+          <div class="flex items-center gap-3 text-zinc-400">
+            <a
+              v-if="safeWebsiteUrl(target.website)"
+              :href="safeWebsiteUrl(target.website)!"
+              target="_blank"
+              rel="noopener noreferrer"
+              @click.stop
+              class="hover:text-white inline-flex items-center gap-0.5 transition-colors"
             >
-              <div class="flex items-center gap-2 min-w-0">
-                <span
-                  class="w-4 h-4 rounded-full flex items-center justify-center text-[10px] font-bold text-white flex-shrink-0"
-                  :style="{ backgroundColor: sp.color }"
-                >
-                  {{ spIdx + 1 }}
-                </span>
-                <span class="truncate text-slate-300">{{ sp.name.split(',')[0] }}</span>
-              </div>
+              <span>Website</span>
+              <ExternalLink class="w-2.5 h-2.5" />
+            </a>
+            <a
+              :href="getGoogleMapsUrl(target)"
+              target="_blank"
+              rel="noopener noreferrer"
+              @click.stop
+              class="hover:text-white inline-flex items-center gap-0.5 transition-colors"
+            >
+              <span>Directions</span>
+              <ExternalLink class="w-2.5 h-2.5" />
+            </a>
+            <a
+              :href="getOsmUrl(target)"
+              target="_blank"
+              rel="noopener noreferrer"
+              @click.stop
+              class="hover:text-white transition-colors"
+            >
+              OSM
+            </a>
+          </div>
+        </div>
 
-              <div class="flex items-center gap-2.5 text-slate-300 font-mono text-[10px] flex-shrink-0">
-                <span title="Road Distance">{{ formatDistance(target.metrics.road.individual[spIdx] || 0) }}</span>
-                <span class="text-slate-400">•</span>
-                <span class="text-amber-400" title="Driving Time">{{ formatDuration(target.metrics.time.individual[spIdx] || 0) }}</span>
-              </div>
+        <!-- Expanded Per-Attendee Commute Rows -->
+        <div
+          v-if="expandedTargetIds.has(target.id) && startPoints.length > 0"
+          class="mt-2.5 pt-2 border-t border-white/[0.06] space-y-1.5"
+        >
+          <div
+            v-for="(sp, spIdx) in startPoints"
+            :key="sp.id"
+            class="flex items-center justify-between text-xs"
+          >
+            <div class="flex items-center gap-2 min-w-0">
+              <span
+                class="w-2 h-2 rounded-full shrink-0"
+                :style="{ backgroundColor: sp.color }"
+              ></span>
+              <span class="truncate text-zinc-300">{{ sp.name.split(',')[0] }}</span>
             </div>
 
-            <!-- Variance / Fairness indicator -->
-            <div class="flex justify-between items-center text-[10px] text-slate-400 px-1 pt-1">
-              <span>Trip Spread:</span>
-              <span>
-                ±{{ formatDuration(target.metrics.time.stdDev) }} (Min: {{ formatDuration(target.metrics.time.min) }} / Max: {{ formatDuration(target.metrics.time.max) }})
-              </span>
+            <div class="flex items-center gap-2 font-mono tabular-nums text-[11px] shrink-0">
+              <span class="text-zinc-400">{{ formatDistance(target.metrics.road.individual[spIdx] || 0) }}</span>
+              <span class="text-zinc-600">·</span>
+              <span class="text-zinc-200">{{ formatDuration(target.metrics.time.individual[spIdx] || 0) }}</span>
             </div>
+          </div>
+
+          <div v-if="target.openingHours?.raw || target.phone" class="pt-1 text-[11px] text-zinc-500 flex flex-wrap gap-x-3 gap-y-1">
+            <span v-if="target.openingHours?.raw" class="font-mono">{{ target.openingHours.raw }}</span>
+            <a v-if="target.phone" :href="`tel:${target.phone}`" @click.stop class="hover:text-zinc-300">{{ target.phone }}</a>
           </div>
         </div>
       </div>
     </div>
-  </div>
+  </section>
 </template>

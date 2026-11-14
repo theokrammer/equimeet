@@ -6,11 +6,16 @@ export default {
   ],
   theme: {
     extend: {
+      fontFamily: {
+        sans: ['"DM Sans"', 'system-ui', '-apple-system', 'sans-serif'],
+        display: ['"Plus Jakarta Sans"', 'system-ui', '-apple-system', 'sans-serif'],
+        mono: ['"JetBrains Mono"', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+      },
       colors: {
-        'mode-air': '#0284c7',   // Sky Blue (Air distance)
-        'mode-road': '#10b981',  // Emerald Green (Road distance)
-        'mode-time': '#f59e0b',  // Amber / Warm Gold (Driving time)
-      }
+        'mode-air': '#0284c7',
+        'mode-road': '#059669',
+        'mode-time': '#f59e0b',
+      },
     },
   },
   plugins: [],

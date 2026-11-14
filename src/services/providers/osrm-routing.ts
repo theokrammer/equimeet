@@ -20,8 +20,33 @@ export function haversineDistance(
   return R * c
 }
 
+interface CachedMatrixResult {
+  roadDistances: number[][]
+  drivingTimes: number[][]
+  source: 'osrm' | 'fallback'
+}
+
 export class OsrmRoutingProvider implements RoutingProvider {
   private baseUrl = 'https://router.project-osrm.org/table/v1/driving'
+  private matrixCache = new Map<string, CachedMatrixResult>()
+  public lastSource: 'osrm' | 'fallback' = 'osrm'
+
+  private buildCacheKey(
+    origins: { lat: number; lon: number }[],
+    destinations: { lat: number; lon: number }[]
+  ): string {
+    const oKey = origins.map((p) => `${p.lat.toFixed(5)},${p.lon.toFixed(5)}`).join('|')
+    const dKey = destinations.map((p) => `${p.lat.toFixed(5)},${p.lon.toFixed(5)}`).join('|')
+    return `${oKey}=>${dKey}`
+  }
+
+  private setCache(key: string, value: CachedMatrixResult) {
+    if (this.matrixCache.size >= 40) {
+      const oldest = this.matrixCache.keys().next().value
+      if (oldest !== undefined) this.matrixCache.delete(oldest)
+    }
+    this.matrixCache.set(key, value)
+  }
 
   /**
    * Calculates driving distance matrix (meters) and duration matrix (seconds)
@@ -37,6 +62,17 @@ export class OsrmRoutingProvider implements RoutingProvider {
   }> {
     if (origins.length === 0 || destinations.length === 0) {
       return { roadDistances: [], drivingTimes: [], source: 'osrm' }
+    }
+
+    const cacheKey = this.buildCacheKey(origins, destinations)
+    const cached = this.matrixCache.get(cacheKey)
+    if (cached) {
+      this.lastSource = cached.source
+      return {
+        roadDistances: cached.roadDistances.map((r) => [...r]),
+        drivingTimes: cached.drivingTimes.map((r) => [...r]),
+        source: cached.source,
+      }
     }
 
     try {
@@ -58,7 +94,18 @@ export class OsrmRoutingProvider implements RoutingProvider {
 
         const url = `${this.baseUrl}/${coords}?sources=${sources}&destinations=${destIndices}&annotations=duration,distance`
 
-        const res = await fetch(url, { headers: { Accept: 'application/json' } })
+        const controller = new AbortController()
+        const timeoutId = setTimeout(() => controller.abort(), 8000)
+        let res: Response
+        try {
+          res = await fetch(url, {
+            headers: { Accept: 'application/json' },
+            signal: controller.signal,
+          })
+        } finally {
+          clearTimeout(timeoutId)
+        }
+
         if (!res.ok) {
           throw new Error(`OSRM HTTP status ${res.status}`)
         }
@@ -74,50 +121,47 @@ export class OsrmRoutingProvider implements RoutingProvider {
           const timeRow = data.durations[originIdx] || []
 
           for (let cIdx = 0; cIdx < destChunk.length; cIdx++) {
-            // Null or 0 fallback
-            const d = distRow[cIdx] != null ? distRow[cIdx] : this.estimateRoadDist(origins[originIdx], destChunk[cIdx])
-            const t = timeRow[cIdx] != null ? timeRow[cIdx] : this.estimateDrivingTime(d)
+            const d =
+              distRow[cIdx] != null
+                ? distRow[cIdx]
+                : this.estimateRoadDist(origins[originIdx], destChunk[cIdx])
+            const t =
+              timeRow[cIdx] != null
+                ? timeRow[cIdx]
+                : this.estimateDrivingTime(d)
             allDistances[originIdx].push(d)
             allTimes[originIdx].push(t)
           }
         }
       }
 
-      return {
+      const result: CachedMatrixResult = {
         roadDistances: allDistances,
         drivingTimes: allTimes,
-        source: 'osrm' as const,
+        source: 'osrm',
       }
+      this.lastSource = 'osrm'
+      this.setCache(cacheKey, result)
+      return result
     } catch (err) {
       console.warn('OSRM matrix request failed, using intelligent geometric estimation fallback:', err)
+      this.lastSource = 'fallback'
       return this.fallbackEstimates(origins, destinations)
     }
   }
 
   private estimateRoadDist(origin: { lat: number; lon: number }, dest: { lat: number; lon: number }): number {
     const air = haversineDistance(origin.lat, origin.lon, dest.lat, dest.lon)
-    // Non-linear road detour factor based on distance:
-    // Short trips (urban/suburban) have frequent turns and detours (~1.40x)
-    // Medium regional trips follow state highways (~1.30x)
-    // Long trips use straighter motorways/highways (~1.22x)
     const detourFactor = air < 20000 ? 1.40 : air < 70000 ? 1.30 : 1.22
     return air * detourFactor
   }
 
   private estimateDrivingTime(roadMeters: number): number {
-    // Distance-dependent speed curve reflecting realistic road hierarchy:
-    // Short trips (< 15 km): Urban / local speeds ~38 km/h (10.5 m/s)
-    // Medium trips (15 - 60 km): Regional B-roads ~68 km/h (18.9 m/s)
-    // Long trips (> 60 km): Autobahn / highway cruising ~108 km/h (30.0 m/s)
     if (roadMeters < 15000) {
       return Math.round(roadMeters / 10.5)
     } else if (roadMeters < 60000) {
       return Math.round(roadMeters / 18.9)
     } else {
-      // Blended tiered speed:
-      // First 15km urban (15000 / 10.5 = 1429s)
-      // Next 45km regional (45000 / 18.9 = 2381s)
-      // Remaining distance at highway speed (rest / 30.0s)
       const highwayMeters = roadMeters - 60000
       return Math.round(1429 + 2381 + highwayMeters / 30.0)
     }

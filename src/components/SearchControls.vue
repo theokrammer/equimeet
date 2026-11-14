@@ -1,42 +1,33 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, watch, onMounted, onUnmounted } from 'vue'
 import {
   OptimizationMode,
   CenterPoint,
-  MODE_LABELS,
-  MODE_COLORS,
-  MODE_DESCRIPTIONS,
   CATEGORY_PRESETS,
 } from '../types'
 import { GeocodingProvider } from '../services/interfaces'
 import {
-  Compass,
-  Route,
-  Clock,
-  Target,
   Crosshair,
   MapPin,
   RotateCcw,
-  Utensils,
-  Smile,
-  Coffee,
-  Waves,
-  Trees,
   Search,
-  SlidersHorizontal,
-  Trash2,
   Loader2,
+  Layers,
+  Eye,
+  EyeOff,
+  Lock,
 } from 'lucide-vue-next'
 
 const props = defineProps<{
   mode: OptimizationMode
+  visibleCenters: { air: boolean; road: boolean; time: boolean; manual: boolean }
   radiusKm: number
   selectedCategory: string
   customQuery: string
   canSearch: boolean
   isSearching: boolean
   hasTargetPoints?: boolean
-  targetCount?: number
+  resultsStale?: boolean
   manualCenter?: CenterPoint | null
   isSettingManualCenter?: boolean
   geocodingProvider?: GeocodingProvider
@@ -44,32 +35,77 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'update:mode', mode: OptimizationMode): void
+  (e: 'toggle-ring', mode: OptimizationMode): void
   (e: 'update:radiusKm', radius: number): void
   (e: 'update:selectedCategory', cat: string): void
   (e: 'update:customQuery', query: string): void
   (e: 'search'): void
-  (e: 'clear-targets'): void
   (e: 'toggle-map-placement'): void
   (e: 'set-manual-center', coords: { lat: number; lon: number }, name?: string): void
   (e: 'reset-manual-center'): void
+  (e: 'open-transit-trial'): void
 }>()
 
+const ringsMenuRef = ref<HTMLElement | null>(null)
 const localCustomQuery = ref(props.customQuery)
+const lastPresetCategory = ref(
+  props.selectedCategory !== 'custom' ? props.selectedCategory : 'playground'
+)
 const manualAddressQuery = ref('')
 const isSearchingAddress = ref(false)
 const manualSearchResults = ref<{ name: string; lat: number; lon: number }[]>([])
+const showRingsMenu = ref(false)
+let manualSearchController: AbortController | null = null
+
+const handleOutsideClick = (e: MouseEvent) => {
+  if (showRingsMenu.value && ringsMenuRef.value && !ringsMenuRef.value.contains(e.target as Node)) {
+    showRingsMenu.value = false
+  }
+}
+
+onMounted(() => {
+  document.addEventListener('mousedown', handleOutsideClick)
+})
+
+watch(
+  () => props.customQuery,
+  (val) => {
+    localCustomQuery.value = val
+  }
+)
+
+watch(
+  () => props.selectedCategory,
+  (val) => {
+    if (val && val !== 'custom') {
+      lastPresetCategory.value = val
+    }
+  }
+)
+
+onUnmounted(() => {
+  document.removeEventListener('mousedown', handleOutsideClick)
+  if (manualSearchController) manualSearchController.abort()
+})
 
 const searchManualAddress = async () => {
   if (!manualAddressQuery.value.trim() || !props.geocodingProvider) return
+  if (manualSearchController) manualSearchController.abort()
+  manualSearchController = new AbortController()
   isSearchingAddress.value = true
   try {
-    const results = await props.geocodingProvider.search(manualAddressQuery.value.trim())
+    const results = await props.geocodingProvider.search(
+      manualAddressQuery.value.trim(),
+      manualSearchController.signal
+    )
     manualSearchResults.value = results.slice(0, 5)
     if (results.length === 1) {
       selectManualLocation(results[0])
     }
-  } catch (err) {
-    console.error('Manual address lookup error:', err)
+  } catch (err: any) {
+    if (err?.name !== 'AbortError') {
+      console.error('Manual address lookup error:', err)
+    }
   } finally {
     isSearchingAddress.value = false
   }
@@ -82,12 +118,11 @@ const selectManualLocation = (item: { name: string; lat: number; lon: number }) 
 }
 
 const onManualAddressBlur = () => {
-  setTimeout(() => {
-    manualSearchResults.value = []
-  }, 180)
+  manualSearchResults.value = []
 }
 
 const handleCategoryClick = (id: string) => {
+  lastPresetCategory.value = id
   emit('update:selectedCategory', id)
   emit('update:customQuery', '')
   localCustomQuery.value = ''
@@ -100,288 +135,272 @@ const handleCustomQueryInput = (e: Event) => {
   if (val.trim()) {
     emit('update:selectedCategory', 'custom')
   } else {
-    emit('update:selectedCategory', 'restaurant')
+    emit('update:selectedCategory', lastPresetCategory.value || 'playground')
   }
 }
 
-const getCategoryIcon = (iconName: string) => {
-  switch (iconName) {
-    case 'Utensils': return Utensils
-    case 'Smile': return Smile
-    case 'Coffee': return Coffee
-    case 'Waves': return Waves
-    case 'Trees': return Trees
-    default: return Search
-  }
-}
+const modeItems: { id: OptimizationMode; label: string; dotClass: string }[] = [
+  { id: 'air', label: 'Air', dotClass: 'bg-sky-400' },
+  { id: 'road', label: 'Road', dotClass: 'bg-emerald-400' },
+  { id: 'time', label: 'Drive time', dotClass: 'bg-amber-400' },
+  { id: 'manual', label: 'Custom', dotClass: 'bg-violet-400' },
+]
+
+const ringItems: { id: OptimizationMode; label: string; dotClass: string }[] = [
+  { id: 'air', label: 'Air distance ring', dotClass: 'bg-sky-400' },
+  { id: 'road', label: 'Road distance ring', dotClass: 'bg-emerald-400' },
+  { id: 'time', label: 'Drive time ring', dotClass: 'bg-amber-400' },
+  { id: 'manual', label: 'Custom center ring', dotClass: 'bg-violet-400' },
+]
 </script>
 
 <template>
-  <div class="space-y-5">
-    <!-- 1. Optimization Mode Selection -->
-    <div>
-      <div class="flex items-center justify-between mb-2">
-        <label class="text-xs font-semibold uppercase tracking-wider text-slate-400">
-          Optimization Center Mode
-        </label>
-        <span class="text-[11px] font-medium" :style="{ color: MODE_COLORS[mode] }">
-          {{ MODE_LABELS[mode] }}
-        </span>
-      </div>
+  <section class="space-y-3">
+    <!-- Center Mode Segmented Control + Map Rings Popover -->
+    <div class="space-y-1.5">
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-xs font-medium text-zinc-400">Center calculation</span>
 
-      <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
-        <!-- Air Distance Mode -->
-        <button
-          type="button"
-          @click="emit('update:mode', 'air')"
-          class="flex flex-col items-center gap-1.5 p-2 rounded-xl border text-xs font-medium transition-all"
-          :class="[
-            mode === 'air'
-              ? 'bg-sky-950/60 border-sky-500 text-sky-300 shadow-md shadow-sky-950/40'
-              : 'bg-slate-800/60 border-slate-700/80 text-slate-400 hover:text-slate-200 hover:bg-slate-800'
-          ]"
-        >
-          <Compass class="w-4 h-4" :class="mode === 'air' ? 'text-sky-400' : 'text-slate-400'" />
-          <span class="text-[11px] leading-tight text-center">Air Dist</span>
-        </button>
-
-        <!-- Road Distance Mode -->
-        <button
-          type="button"
-          @click="emit('update:mode', 'road')"
-          class="flex flex-col items-center gap-1.5 p-2 rounded-xl border text-xs font-medium transition-all"
-          :class="[
-            mode === 'road'
-              ? 'bg-emerald-950/60 border-emerald-500 text-emerald-300 shadow-md shadow-emerald-950/40'
-              : 'bg-slate-800/60 border-slate-700/80 text-slate-400 hover:text-slate-200 hover:bg-slate-800'
-          ]"
-        >
-          <Route class="w-4 h-4" :class="mode === 'road' ? 'text-emerald-400' : 'text-slate-400'" />
-          <span class="text-[11px] leading-tight text-center">Road Dist</span>
-        </button>
-
-        <!-- Driving Time Mode -->
-        <button
-          type="button"
-          @click="emit('update:mode', 'time')"
-          class="flex flex-col items-center gap-1.5 p-2 rounded-xl border text-xs font-medium transition-all"
-          :class="[
-            mode === 'time'
-              ? 'bg-amber-950/60 border-amber-500 text-amber-300 shadow-md shadow-amber-950/40'
-              : 'bg-slate-800/60 border-slate-700/80 text-slate-400 hover:text-slate-200 hover:bg-slate-800'
-          ]"
-        >
-          <Clock class="w-4 h-4" :class="mode === 'time' ? 'text-amber-400' : 'text-slate-400'" />
-          <span class="text-[11px] leading-tight text-center">Drive Time</span>
-        </button>
-
-        <!-- Manual Center Mode -->
-        <button
-          type="button"
-          @click="emit('update:mode', 'manual')"
-          class="flex flex-col items-center gap-1.5 p-2 rounded-xl border text-xs font-medium transition-all"
-          :class="[
-            mode === 'manual'
-              ? 'bg-violet-950/70 border-violet-500 text-violet-300 shadow-md shadow-violet-950/40 ring-1 ring-violet-500/40'
-              : 'bg-slate-800/60 border-slate-700/80 text-slate-400 hover:text-slate-200 hover:bg-slate-800'
-          ]"
-        >
-          <Target class="w-4 h-4" :class="mode === 'manual' ? 'text-violet-400' : 'text-slate-400'" />
-          <span class="text-[11px] leading-tight text-center">Manual</span>
-        </button>
-      </div>
-
-      <p class="text-[11px] text-slate-400 mt-2 italic">
-        {{ MODE_DESCRIPTIONS[mode] }}
-      </p>
-
-      <!-- Dedicated Manual Center Configuration Card (Visible when mode === 'manual') -->
-      <div
-        v-if="mode === 'manual'"
-        class="mt-3 p-3 rounded-xl border border-violet-500/40 bg-violet-950/20 space-y-2.5 animate-fadeIn"
-      >
-        <div class="flex items-center justify-between">
-          <div class="flex items-center gap-2">
-            <span class="w-2.5 h-2.5 rounded-sm rotate-45 bg-violet-400 shadow-sm"></span>
-            <span class="text-xs font-bold text-violet-200 uppercase tracking-wider">Manual Center Point</span>
-          </div>
-          <span
-            v-if="manualCenter"
-            class="text-[10px] font-mono text-violet-300 bg-violet-900/60 border border-violet-700/60 px-2 py-0.5 rounded-full"
-          >
-            {{ manualCenter.lat.toFixed(4) }}, {{ manualCenter.lon.toFixed(4) }}
-          </span>
-        </div>
-
-        <div v-if="manualCenter" class="text-xs text-slate-300 flex items-center gap-1.5 font-medium">
-          <MapPin class="w-3.5 h-3.5 text-violet-400 flex-shrink-0" />
-          <span class="truncate">{{ manualCenter.label }}</span>
-        </div>
-
-        <!-- Address Search for Manual Center -->
-        <div class="relative">
-          <input
-            type="text"
-            v-model="manualAddressQuery"
-            @keydown.enter.prevent="searchManualAddress"
-            @blur="onManualAddressBlur"
-            placeholder="Search city or address for center..."
-            class="w-full bg-slate-900/90 border border-violet-500/40 focus:border-violet-400 focus:ring-1 focus:ring-violet-400 rounded-lg pl-8 pr-16 py-1.5 text-xs text-slate-100 placeholder-slate-500 outline-none transition-all"
-          />
-          <Search class="w-3.5 h-3.5 text-violet-400/70 absolute left-2.5 top-2 pointer-events-none" />
+        <div ref="ringsMenuRef" class="relative">
           <button
             type="button"
-            @click="searchManualAddress"
-            :disabled="isSearchingAddress || !manualAddressQuery.trim()"
-            class="absolute right-1 top-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-violet-600 hover:bg-violet-500 text-white disabled:opacity-50 transition-colors"
+            @click="showRingsMenu = !showRingsMenu"
+            class="inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-white transition-colors"
+            title="Show or hide the 4 search radius rings on the map"
           >
-            <Loader2 v-if="isSearchingAddress" class="w-3 h-3 animate-spin" />
-            <span v-else>Find</span>
+            <Layers class="w-3.5 h-3.5" />
+            <span>Map rings</span>
           </button>
 
-          <!-- Autocomplete Dropdown -->
           <div
-            v-if="manualSearchResults.length > 0"
-            class="absolute left-0 right-0 top-full mt-1 bg-slate-900 border border-violet-500/50 rounded-lg shadow-xl z-30 max-h-48 overflow-y-auto divide-y divide-slate-800"
+            v-if="showRingsMenu"
+            class="absolute right-0 top-full mt-1.5 w-52 bg-zinc-900 border border-white/10 rounded-lg shadow-2xl z-40 p-1.5 space-y-0.5 animate-fadeIn"
           >
+            <div class="px-2 py-1 text-[11px] font-medium text-zinc-500">
+              Visible map rings
+            </div>
             <button
-              v-for="(item, idx) in manualSearchResults"
-              :key="idx"
+              v-for="ring in ringItems"
+              :key="ring.id"
               type="button"
-              @click="selectManualLocation(item)"
-              class="w-full text-left p-2 text-xs text-slate-200 hover:bg-violet-950/60 hover:text-violet-200 flex items-center gap-2 transition-colors"
+              @click="emit('toggle-ring', ring.id)"
+              class="w-full flex items-center justify-between px-2 py-1.5 rounded-md text-xs hover:bg-zinc-800 transition-colors"
+              :class="visibleCenters[ring.id] ? 'text-zinc-100' : 'text-zinc-500'"
             >
-              <MapPin class="w-3 h-3 text-violet-400 flex-shrink-0" />
-              <span class="truncate">{{ item.name }}</span>
+              <span class="flex items-center gap-2">
+                <span class="w-2 h-2 rounded-full" :class="ring.dotClass"></span>
+                <span>{{ ring.label }}</span>
+              </span>
+              <Eye v-if="visibleCenters[ring.id]" class="w-3.5 h-3.5 text-zinc-300" />
+              <EyeOff v-else class="w-3.5 h-3.5 text-zinc-600" />
             </button>
           </div>
         </div>
+      </div>
 
-        <!-- Action Buttons -->
-        <div class="flex items-center gap-2 pt-1">
-          <button
-            type="button"
-            @click="emit('toggle-map-placement')"
-            class="flex-1 py-1.5 px-2.5 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 transition-all"
-            :class="[
-              isSettingManualCenter
-                ? 'bg-violet-600 border-violet-400 text-white shadow-md animate-pulse'
-                : 'bg-violet-950/60 border-violet-500/60 hover:bg-violet-900/60 text-violet-200'
-            ]"
-          >
-            <Crosshair class="w-3.5 h-3.5 text-violet-300" />
-            <span>{{ isSettingManualCenter ? 'Click Map Now...' : 'Click Map to Position' }}</span>
-          </button>
-
-          <button
-            type="button"
-            @click="emit('reset-manual-center')"
-            class="py-1.5 px-2.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium flex items-center gap-1 transition-colors"
-            title="Reset to center between all attendees"
-          >
-            <RotateCcw class="w-3.5 h-3.5" />
-            <span>Reset</span>
-          </button>
-        </div>
+      <div class="grid grid-cols-4 gap-1 p-1 rounded-lg bg-zinc-900 border border-white/[0.07]">
+        <button
+          v-for="item in modeItems"
+          :key="item.id"
+          type="button"
+          @click="emit('update:mode', item.id)"
+          class="flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap"
+          :class="
+            mode === item.id
+              ? 'bg-zinc-800 text-white shadow-sm'
+              : 'text-zinc-400 hover:text-zinc-200'
+          "
+        >
+          <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="item.dotClass"></span>
+          <span class="truncate">{{ item.label }}</span>
+        </button>
       </div>
     </div>
 
-    <!-- 2. Search Radius Slider (1 km - 20 km in steps of 1 km) -->
-    <div>
-      <div class="flex items-center justify-between mb-2">
-        <label class="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-          <SlidersHorizontal class="w-3.5 h-3.5 text-slate-400" />
-          Search Radius
-        </label>
-        <div class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-slate-800 border border-slate-700 text-sky-400">
-          {{ radiusKm }} km
-        </div>
+    <!-- Custom Center Configuration (only when mode === 'manual') -->
+    <div
+      v-if="mode === 'manual'"
+      class="p-3 rounded-lg border border-white/[0.08] bg-zinc-900/60 space-y-2.5 animate-fadeIn"
+    >
+      <div class="flex items-center justify-between text-xs">
+        <span class="font-medium text-zinc-200 flex items-center gap-1.5">
+          <MapPin class="w-3.5 h-3.5 text-violet-400" />
+          <span class="truncate max-w-[200px]">{{ manualCenter?.label || 'Set custom center' }}</span>
+        </span>
+        <span v-if="manualCenter" class="font-mono tabular-nums text-[11px] text-zinc-500">
+          {{ manualCenter.lat.toFixed(3) }}, {{ manualCenter.lon.toFixed(3) }}
+        </span>
       </div>
 
-      <div class="space-y-1">
+      <div class="relative">
         <input
-          type="range"
-          min="1"
-          max="20"
-          step="1"
-          :value="radiusKm"
-          @input="emit('update:radiusKm', parseInt(($event.target as HTMLInputElement).value))"
-          class="w-full h-2 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-sky-500"
+          type="text"
+          v-model="manualAddressQuery"
+          @keydown.enter.prevent="searchManualAddress"
+          @blur="onManualAddressBlur"
+          placeholder="Search city or address for center..."
+          class="w-full bg-zinc-950 border border-white/[0.08] focus:border-white/30 rounded-lg pl-8 pr-14 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 outline-none"
         />
-        <div class="flex justify-between text-[10px] text-slate-400 px-0.5">
-          <span>1 km</span>
-          <span>5 km</span>
-          <span>10 km</span>
-          <span>15 km</span>
-          <span>20 km</span>
+        <Search class="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-2 pointer-events-none" />
+        <button
+          type="button"
+          @click="searchManualAddress"
+          :disabled="isSearchingAddress || !manualAddressQuery.trim()"
+          class="absolute right-1 top-1 px-2 py-0.5 rounded text-[11px] font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 disabled:opacity-40"
+        >
+          <Loader2 v-if="isSearchingAddress" class="w-3 h-3 animate-spin" />
+          <span v-else>Find</span>
+        </button>
+
+        <div
+          v-if="manualSearchResults.length > 0"
+          class="absolute left-0 right-0 top-full mt-1 bg-zinc-900 border border-white/10 rounded-lg shadow-xl z-30 max-h-44 overflow-y-auto divide-y divide-white/[0.06]"
+        >
+          <button
+            v-for="(item, idx) in manualSearchResults"
+            :key="idx"
+            type="button"
+            @mousedown.prevent="selectManualLocation(item)"
+            class="w-full text-left px-2.5 py-2 text-xs text-zinc-200 hover:bg-zinc-800 flex items-center gap-2"
+          >
+            <MapPin class="w-3 h-3 text-violet-400 shrink-0" />
+            <span class="truncate">{{ item.name }}</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <button
+          type="button"
+          @click="emit('toggle-map-placement')"
+          class="flex-1 py-1.5 px-2.5 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors"
+          :class="
+            isSettingManualCenter
+              ? 'bg-violet-500/20 border-violet-400/60 text-violet-200'
+              : 'bg-zinc-950 border-white/[0.08] text-zinc-300 hover:bg-zinc-800'
+          "
+        >
+          <Crosshair class="w-3.5 h-3.5" />
+          <span>{{ isSettingManualCenter ? 'Click map now' : 'Click map to set' }}</span>
+        </button>
+
+        <button
+          type="button"
+          @click="emit('reset-manual-center')"
+          class="py-1.5 px-2.5 rounded-lg border border-white/[0.08] bg-zinc-950 hover:bg-zinc-800 text-zinc-300 text-xs font-medium flex items-center gap-1 transition-colors"
+          title="Reset to group midpoint"
+        >
+          <RotateCcw class="w-3.5 h-3.5" />
+          <span>Reset</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Travel Mode + Search Radius Row (side-by-side on mobile & desktop) -->
+    <div class="grid grid-cols-12 gap-2.5 items-start">
+      <!-- Travel mode with Pro hooks -->
+      <div class="col-span-7 space-y-1">
+        <span class="text-xs font-medium text-zinc-400 block">Travel mode</span>
+        <div class="grid grid-cols-3 gap-0.5 p-0.5 rounded-lg bg-zinc-900 border border-white/[0.07] text-[11px]">
+          <button
+            type="button"
+            class="py-1 px-1.5 rounded-md bg-zinc-800 text-white font-medium text-center whitespace-nowrap"
+          >
+            Drive
+          </button>
+          <button
+            type="button"
+            @click="emit('open-transit-trial')"
+            class="py-1 px-1 rounded-md text-zinc-400 hover:text-zinc-200 flex items-center justify-center gap-1 whitespace-nowrap transition-colors"
+            title="Mixed public transit routing (Pro trial)"
+          >
+            <Lock class="w-2.5 h-2.5 text-zinc-500 shrink-0" />
+            <span>Transit</span>
+          </button>
+          <button
+            type="button"
+            @click="emit('open-transit-trial')"
+            class="py-1 px-1 rounded-md text-zinc-400 hover:text-zinc-200 flex items-center justify-center gap-1 whitespace-nowrap transition-colors"
+            title="Cycling routing (Pro trial)"
+          >
+            <Lock class="w-2.5 h-2.5 text-zinc-500 shrink-0" />
+            <span>Bike</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Radius Slider -->
+      <div class="col-span-5 space-y-1">
+        <div class="flex items-center justify-between text-xs">
+          <span class="font-medium text-zinc-400">Radius</span>
+          <span class="font-mono tabular-nums font-medium text-zinc-200">{{ radiusKm }} km</span>
+        </div>
+        <div class="pt-1">
+          <input
+            type="range"
+            min="1"
+            max="20"
+            step="1"
+            :value="radiusKm"
+            @input="emit('update:radiusKm', parseInt(($event.target as HTMLInputElement).value))"
+            class="w-full h-1.5 bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-white"
+          />
+          <div class="flex justify-between text-[10px] font-mono tabular-nums text-zinc-500 mt-0.5">
+            <span>1</span>
+            <span>10</span>
+            <span>20 km</span>
+          </div>
         </div>
       </div>
     </div>
 
-    <!-- 3. Query / Category Selection -->
-    <div>
-      <label class="text-xs font-semibold uppercase tracking-wider text-slate-400 block mb-2">
-        Target POI Search
-      </label>
-
-      <!-- Category Pills -->
-      <div class="flex flex-wrap gap-1.5 mb-2.5">
+    <!-- Venue Category & Search Input -->
+    <div class="space-y-2">
+      <div class="flex flex-wrap gap-1 p-1 rounded-lg bg-zinc-900 border border-white/[0.07]">
         <button
           v-for="cat in CATEGORY_PRESETS"
           :key="cat.id"
           type="button"
           @click="handleCategoryClick(cat.id)"
-          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-all"
-          :class="[
+          class="flex-1 min-w-fit px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap"
+          :class="
             selectedCategory === cat.id && !localCustomQuery
-              ? 'bg-sky-500/20 border-sky-400 text-sky-300 shadow-sm'
-              : 'bg-slate-800/80 border-slate-700 text-slate-300 hover:bg-slate-700 hover:text-white'
-          ]"
+              ? 'bg-zinc-800 text-white shadow-sm'
+              : 'text-zinc-400 hover:text-zinc-200'
+          "
         >
-          <component :is="getCategoryIcon(cat.icon)" class="w-3.5 h-3.5" />
           {{ cat.label }}
         </button>
       </div>
 
-      <!-- Free-Text Search -->
-      <div class="relative">
-        <input
-          type="text"
-          :value="localCustomQuery"
-          @input="handleCustomQueryInput"
-          placeholder="Or type custom query (e.g., pizzeria, bakery, museum)..."
-          class="w-full bg-slate-800/90 border border-slate-700 focus:border-sky-500 focus:ring-1 focus:ring-sky-500 rounded-xl pl-9 pr-3.5 py-2 text-xs text-slate-100 placeholder-slate-400 outline-none transition-all"
-        />
-        <Search class="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5 pointer-events-none" />
+      <div class="flex gap-2">
+        <div class="relative flex-1">
+          <input
+            type="text"
+            :value="localCustomQuery"
+            @input="handleCustomQueryInput"
+            @keydown.enter.prevent="canSearch && !isSearching && emit('search')"
+            placeholder="Or type any venue (e.g., sushi, coworking, beer garden)..."
+            class="w-full bg-zinc-900 border border-white/[0.08] focus:border-white/30 rounded-lg pl-8 pr-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition-colors"
+          />
+          <Search class="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-2.5 pointer-events-none" />
+        </div>
+
+        <button
+          type="button"
+          @click="emit('search')"
+          :disabled="!canSearch || isSearching"
+          class="px-4 py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0"
+          :class="
+            !canSearch || isSearching
+              ? 'bg-zinc-800 text-zinc-500 cursor-not-allowed'
+              : 'bg-white text-zinc-950 hover:bg-zinc-200'
+          "
+        >
+          <Loader2 v-if="isSearching" class="w-3.5 h-3.5 animate-spin" />
+          <span>{{ isSearching ? 'Searching...' : (resultsStale && hasTargetPoints ? 'Refresh spots' : 'Find spots') }}</span>
+        </button>
       </div>
     </div>
-
-    <!-- 4. Action Button -->
-    <button
-      type="button"
-      @click="emit('search')"
-      :disabled="!canSearch || isSearching"
-      class="w-full py-3 px-4 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 shadow-lg transition-all"
-      :class="[
-        !canSearch || isSearching
-          ? 'bg-slate-800 border border-slate-700 text-slate-400 cursor-not-allowed'
-          : 'bg-gradient-to-r from-sky-500 via-emerald-500 to-amber-500 text-white hover:brightness-110 active:scale-[0.99] shadow-sky-500/20'
-      ]"
-    >
-      <div v-if="isSearching" class="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
-      <Search v-else class="w-4 h-4" />
-      <span>{{ isSearching ? 'Evaluating Multi-Mode Meetups...' : 'Find Target Meetup Places' }}</span>
-    </button>
-
-    <!-- Clear Target-Points Button -->
-    <button
-      v-if="hasTargetPoints"
-      type="button"
-      @click="emit('clear-targets')"
-      class="w-full py-2.5 px-3 rounded-xl border border-slate-700 bg-slate-800/90 hover:bg-rose-950/60 hover:border-rose-500/50 text-slate-400 hover:text-rose-300 text-xs font-semibold flex items-center justify-center gap-1.5 transition-all shadow-sm"
-    >
-      <Trash2 class="w-3.5 h-3.5 text-rose-400" />
-      <span>Clear Target-Points{{ targetCount ? ` (${targetCount})` : '' }}</span>
-    </button>
-  </div>
+  </section>
 </template>

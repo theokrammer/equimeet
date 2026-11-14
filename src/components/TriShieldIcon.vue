@@ -8,7 +8,6 @@ const props = withDefaults(
     time?: boolean
     size?: number
     strokeWidth?: number
-    showBorder?: boolean
     highlighted?: boolean
   }>(),
   {
@@ -17,7 +16,6 @@ const props = withDefaults(
     time: false,
     size: 28,
     strokeWidth: 1.5,
-    showBorder: true,
     highlighted: false,
   }
 )
@@ -27,18 +25,7 @@ const props = withDefaults(
 // Top-Right vertex: (92, 10)
 // Bottom sharp tip: (50, 94) -> points directly at map coordinate!
 // Center junction: (50, 46)
-//
-// Facet 1 (Top / Air Distance):
-// Points: 8,10 92,10 50,46
-//
-// Facet 2 (Bottom-Left / Road Distance):
-// Points: 8,10 50,46 50,94
-//
-// Facet 3 (Bottom-Right / Driving Time):
-// Points: 92,10 50,46 50,94
 
-// Colors:
-// Inactive / Unfilled: Clean Slate Gray (NOT black)
 const inactiveFill = '#64748b' // Slate-500
 const inactiveStroke = '#94a3b8' // Slate-400
 
@@ -46,21 +33,13 @@ const inactiveStroke = '#94a3b8' // Slate-400
 const airFill = computed(() => (props.air ? '#0284c7' : inactiveFill))
 const airStroke = computed(() => (props.air ? '#38bdf8' : inactiveStroke))
 
-// Road: Vivid high-contrast Emerald / Mint (distinct from map green)
+// Road: Vivid high-contrast Emerald
 const roadFill = computed(() => (props.road ? '#059669' : inactiveFill))
 const roadStroke = computed(() => (props.road ? '#34d399' : inactiveStroke))
 
-// Time: Vibrant Amber / Orange
-const timeFill = computed(() => (props.time ? '#ea580c' : inactiveFill))
+// Time: Vibrant Amber
+const timeFill = computed(() => (props.time ? '#d97706' : inactiveFill))
 const timeStroke = computed(() => (props.time ? '#fbbf24' : inactiveStroke))
-
-const fulfilledCount = computed(() => {
-  let c = 0
-  if (props.air) c++
-  if (props.road) c++
-  if (props.time) c++
-  return c
-})
 
 const activeBorderColor = computed(() => (props.highlighted ? '#facc15' : '#ffffff'))
 const activeBorderWidth = computed(() => (props.highlighted ? 5 : 3))
@@ -75,7 +54,11 @@ const activeBorderWidth = computed(() => (props.highlighted ? 5 : 3))
     <svg
       viewBox="0 0 100 105"
       class="w-full h-full transition-all duration-300"
-      :style="{ filter: highlighted ? 'drop-shadow(0 0 8px rgba(250, 204, 21, 0.85)) drop-shadow(0 3px 6px rgba(0, 0, 0, 0.45))' : 'drop-shadow(0 3px 6px rgba(0, 0, 0, 0.45))' }"
+      :style="{
+        filter: highlighted
+          ? 'drop-shadow(0 0 8px rgba(250, 204, 21, 0.85)) drop-shadow(0 3px 6px rgba(0, 0, 0, 0.45))'
+          : 'drop-shadow(0 3px 6px rgba(0, 0, 0, 0.45))',
+      }"
     >
       <!-- Base Background & Outer Contour Line -->
       <polygon
@@ -92,7 +75,7 @@ const activeBorderWidth = computed(() => (props.highlighted ? 5 : 3))
         points="9,11 91,11 50,46"
         :fill="airFill"
         :stroke="airStroke"
-        stroke-width="1.2"
+        :stroke-width="strokeWidth"
         stroke-linejoin="round"
         class="transition-colors duration-200"
       >
@@ -104,7 +87,7 @@ const activeBorderWidth = computed(() => (props.highlighted ? 5 : 3))
         points="9,11 50,46 50,92"
         :fill="roadFill"
         :stroke="roadStroke"
-        stroke-width="1.2"
+        :stroke-width="strokeWidth"
         stroke-linejoin="round"
         class="transition-colors duration-200"
       >
@@ -116,7 +99,7 @@ const activeBorderWidth = computed(() => (props.highlighted ? 5 : 3))
         points="91,11 50,46 50,92"
         :fill="timeFill"
         :stroke="timeStroke"
-        stroke-width="1.2"
+        :stroke-width="strokeWidth"
         stroke-linejoin="round"
         class="transition-colors duration-200"
       >

@@ -65,7 +65,7 @@ export interface TargetPoint {
 export const MODE_COLORS: Record<OptimizationMode, string> = {
   air: '#0284c7',   // Sky Blue
   road: '#059669',  // High-contrast vibrant Emerald / Sea Green
-  time: '#ea580c',  // Amber / Warm Orange
+  time: '#f59e0b',  // Amber / Warm Gold (matches Tailwind mode-time & amber UI classes)
   manual: '#8b5cf6', // Violet / Purple (Visually distinct from the tri-shield colors)
 }
 
